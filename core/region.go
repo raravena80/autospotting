@@ -1,16 +1,23 @@
+// Copyright (c) 2016-2022 Cristian Măgherușan-Stanciu
+// Licensed under the Open Software License version 3.0
+
 package autospotting
 
 import (
 	"errors"
+	"fmt"
+	"log"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/autoscaling"
+	"github.com/aws/aws-sdk-go/service/cloudformation"
 	"github.com/aws/aws-sdk-go/service/ec2"
-	"github.com/davecgh/go-spew/spew"
+	"github.com/aws/aws-sdk-go/service/sqs"
 )
 
 // Tag represents an Asg Tag: Key, Value
@@ -23,7 +30,8 @@ type Tag struct {
 type region struct {
 	name string
 
-	conf *Config
+	autospotting *AutoSpotting
+	conf         *Config
 	// The key in this map is the instance type.
 	instanceTypeInformation map[string]instanceTypeInformation
 
@@ -41,10 +49,21 @@ type prices struct {
 	onDemand     float64
 	spot         spotPriceMap
 	ebsSurcharge float64
+	premium      float64
 }
 
-// The key in this map is the availavility zone
+// The key in this map is the availability zone
 type spotPriceMap map[string]float64
+
+type instanceTypeFamilyInfo struct {
+	family     string
+	generation int64
+}
+
+type instanceTypeFamilyInfoCache map[string]*instanceTypeFamilyInfo
+
+// Stores the maximum generation for each instance type
+type instanceTypeMaxGenerationCache map[string]int64
 
 func (r *region) enabled() bool {
 
@@ -71,35 +90,32 @@ func (r *region) enabled() bool {
 
 func (r *region) processRegion() {
 
-	logger.Println("Creating connections to the required AWS services in", r.name)
-	r.services.connect(r.name)
+	log.Println("Creating connections to the required AWS services in", r.name)
+	r.services.connect(r.name, r.conf.MainRegion)
 	// only process the regions where we have AutoScaling groups set to be handled
 
 	// setup the filters for asg matching
 	r.setupAsgFilters()
 
-	logger.Println("Scanning for enabled AutoScaling groups in ", r.name)
+	log.Println("Scanning for enabled AutoScaling groups in ", r.name)
 	r.scanForEnabledAutoScalingGroups()
 
 	// only process further the region if there are any enabled autoscaling groups
 	// within it
 	if r.hasEnabledAutoScalingGroups() {
-
-		logger.Println("Scanning full instance information in", r.name)
+		log.Println("Scanning full instance information in", r.name)
 		r.determineInstanceTypeInformation(r.conf)
 
-		debug.Println(spew.Sdump(r.instanceTypeInformation))
-
-		logger.Println("Scanning instances in", r.name)
+		log.Println("Scanning instances in", r.name)
 		err := r.scanInstances()
 		if err != nil {
-			logger.Printf("Failed to scan instances in %s error: %s\n", r.name, err)
+			log.Printf("Failed to scan instances in %s error: %s\n", r.name, err)
 		}
 
-		logger.Println("Processing enabled AutoScaling groups in", r.name)
+		log.Println("Processing enabled AutoScaling groups in", r.name)
 		r.processEnabledAutoScalingGroups()
 	} else {
-		logger.Println(r.name, "has no enabled AutoScaling groups")
+		log.Println(r.name, "has no enabled AutoScaling groups")
 	}
 }
 
@@ -136,6 +152,21 @@ func splitTagAndValue(value string) *Tag {
 	return nil
 }
 
+func (r *region) processDescribeInstancesPage(page *ec2.DescribeInstancesOutput, lastPage bool) bool {
+	debug.Println("Processing page of DescribeInstancesPages for", r.name)
+
+	if len(page.Reservations) > 0 &&
+		page.Reservations[0].Instances != nil {
+
+		for _, res := range page.Reservations {
+			for _, inst := range res.Instances {
+				r.addInstance(inst)
+			}
+		}
+	}
+	return true
+}
+
 func (r *region) scanInstances() error {
 	svc := r.services.ec2
 	input := &ec2.DescribeInstancesInput{
@@ -152,32 +183,39 @@ func (r *region) scanInstances() error {
 
 	r.instances = makeInstances()
 
-	pageNum := 0
 	err := svc.DescribeInstancesPages(
 		input,
-		func(page *ec2.DescribeInstancesOutput, lastPage bool) bool {
-			pageNum++
-			logger.Println("Processing page", pageNum, "of DescribeInstancesPages for", r.name)
-
-			debug.Println(page)
-			if len(page.Reservations) > 0 &&
-				page.Reservations[0].Instances != nil {
-
-				for _, res := range page.Reservations {
-					for _, inst := range res.Instances {
-						r.addInstance(inst)
-					}
-				}
-			}
-			return true
-		},
-	)
+		r.processDescribeInstancesPage)
 
 	if err != nil {
 		return err
 	}
 
 	debug.Println(r.instances.dump())
+
+	return nil
+}
+
+func (r *region) scanInstance(instanceID *string) error {
+	svc := r.services.ec2
+	input := &ec2.DescribeInstancesInput{
+		Filters: []*ec2.Filter{
+			{
+				Name:   aws.String("instance-id"),
+				Values: []*string{instanceID},
+			},
+		},
+	}
+
+	r.instances = makeInstances()
+
+	err := svc.DescribeInstancesPages(
+		input,
+		r.processDescribeInstancesPage)
+
+	if err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -196,16 +234,18 @@ func (r *region) determineInstanceTypeInformation(cfg *Config) {
 
 	var info instanceTypeInformation
 
+	itfic := make(instanceTypeFamilyInfoCache)
+	itmgc := make(instanceTypeMaxGenerationCache)
+
 	for _, it := range *cfg.InstanceData {
 
 		var price prices
-
-		debug.Println(it)
 
 		// populate on-demand information
 		price.onDemand = it.Pricing[r.name].Linux.OnDemand * cfg.OnDemandPriceMultiplier
 		price.spot = make(spotPriceMap)
 		price.ebsSurcharge = it.Pricing[r.name].EBSSurcharge
+		price.premium = r.conf.SpotProductPremium
 
 		// if at this point the instance price is still zero, then that
 		// particular instance type doesn't even exist in the current
@@ -216,11 +256,14 @@ func (r *region) determineInstanceTypeInformation(cfg *Config) {
 			info = instanceTypeInformation{
 				instanceType:        it.InstanceType,
 				vCPU:                it.VCPU,
+				PhysicalProcessor:   it.PhysicalProcessor,
 				memory:              it.Memory,
 				GPU:                 it.GPU,
 				pricing:             price,
 				virtualizationTypes: it.LinuxVirtualizationTypes,
 				hasEBSOptimization:  it.EBSOptimized,
+				EBSThroughput:       it.EBSThroughput,
+				generationDelta:     calculateGenerationDelta(cfg.InstanceData, it.InstanceType, &itfic, &itmgc),
 			}
 
 			if it.Storage != nil {
@@ -229,7 +272,6 @@ func (r *region) determineInstanceTypeInformation(cfg *Config) {
 				info.instanceStoreDeviceCount = it.Storage.Devices
 				info.instanceStoreIsSSD = it.Storage.SSD
 			}
-			debug.Println(info)
 			r.instanceTypeInformation[it.InstanceType] = info
 		}
 	}
@@ -238,10 +280,9 @@ func (r *region) determineInstanceTypeInformation(cfg *Config) {
 	// types would be returned
 
 	if err := r.requestSpotPrices(); err != nil {
-		logger.Println(err.Error())
+		log.Println(err.Error())
 	}
 
-	debug.Println(spew.Sdump(r.instanceTypeInformation))
 }
 
 func (r *region) requestSpotPrices() error {
@@ -256,7 +297,7 @@ func (r *region) requestSpotPrices() error {
 		return errors.New("Couldn't fetch spot prices in " + r.name)
 	}
 
-	// logger.Println("Spot Price list in ", r.name, ":\n", s.data)
+	// log.Println("Spot Price list in ", r.name, ":\n", s.data)
 
 	for _, priceInfo := range s.data {
 
@@ -266,13 +307,13 @@ func (r *region) requestSpotPrices() error {
 		// spot market
 		price, err := strconv.ParseFloat(*priceInfo.SpotPrice, 64)
 		if err != nil {
-			logger.Println(r.name, "Instance type ", instType,
+			debug.Println(r.name, "Instance type ", instType,
 				"is not available on the spot market")
 			continue
 		}
 
 		if r.instanceTypeInformation[instType].pricing.spot == nil {
-			logger.Println(r.name, "Instance data missing for", instType, "in", az,
+			debug.Println(r.name, "Instance data missing for", instType, "in", az,
 				"skipping because this region is currently not supported")
 			continue
 		}
@@ -285,7 +326,15 @@ func (r *region) requestSpotPrices() error {
 }
 
 func tagsMatch(asgTag *autoscaling.TagDescription, filteringTag Tag) bool {
-	return asgTag != nil && *asgTag.Key == filteringTag.Key && *asgTag.Value == filteringTag.Value
+	if asgTag != nil && *asgTag.Key == filteringTag.Key {
+		matched, err := filepath.Match(filteringTag.Value, *asgTag.Value)
+		if err != nil {
+			log.Printf("%s Invalid glob expression or text input in filter %s, the instance list may be smaller than expected", filteringTag.Key, filteringTag.Value)
+			return false
+		}
+		return matched
+	}
+	return false
 }
 
 func isASGWithMatchingTag(tagToMatch Tag, asgTags []*autoscaling.TagDescription) bool {
@@ -309,26 +358,78 @@ func isASGWithMatchingTags(asg *autoscaling.Group, tagsToMatch []Tag) bool {
 	return matchedTags == len(tagsToMatch)
 }
 
+func getTagValueFromASGWithMatchingTag(asg *autoscaling.Group, tagToMatch Tag) *string {
+	for _, asgTag := range asg.Tags {
+		if tagsMatch(asgTag, tagToMatch) {
+			return asgTag.Value
+		}
+	}
+	return nil
+}
+
+func (r *region) isStackUpdating(stackName *string) (string, bool) {
+	stackCompleteStatuses := map[string]struct{}{
+		"CREATE_IN_PROGRESS":       {}, // allow replacing instances from brand new ASGs
+		"CREATE_COMPLETE":          {},
+		"UPDATE_COMPLETE":          {},
+		"UPDATE_ROLLBACK_COMPLETE": {},
+	}
+
+	svc := r.services.cloudFormation
+	input := cloudformation.DescribeStacksInput{
+		StackName: stackName,
+	}
+
+	if output, err := svc.DescribeStacks(&input); err != nil {
+		log.Println("Failed to describe stack", *stackName, "with error:", err.Error())
+	} else {
+		stackStatus := output.Stacks[0].StackStatus
+		if _, exists := stackCompleteStatuses[*stackStatus]; !exists {
+			return *stackStatus, true
+		}
+	}
+
+	return "", false
+}
+
 func (r *region) findMatchingASGsInPageOfResults(groups []*autoscaling.Group,
 	tagsToMatch []Tag) []autoScalingGroup {
 
 	var asgs []autoScalingGroup
 	var optInFilterMode = (r.conf.TagFilteringMode != "opt-out")
 
+	tagCloudFormationStackName := Tag{Key: "aws:cloudformation:stack-name", Value: "*"}
+
 	for _, group := range groups {
 		asgName := *group.AutoScalingGroupName
+
+		if group.MixedInstancesPolicy != nil {
+			debug.Printf("Skipping group %s because it's using a mixed instances policy",
+				asgName)
+			continue
+		}
+
 		groupMatchesExpectedTags := isASGWithMatchingTags(group, tagsToMatch)
 		// Go lacks a logical XOR operator, this is the equivalent to that logical
 		// expression. The goal is to add the matching ASGs when running in opt-in
 		// mode and the other way round.
 		if optInFilterMode != groupMatchesExpectedTags {
-			logger.Printf("Skipping group %s because its tags, the currently "+
+			debug.Printf("Skipping group %s because its tags, the currently "+
 				"configured filtering mode (%s) and tag filters do not align\n",
 				asgName, r.conf.TagFilteringMode)
 			continue
 		}
 
-		logger.Printf("Enabling group %s for processing because its tags, the "+
+		if stackName := getTagValueFromASGWithMatchingTag(group, tagCloudFormationStackName); stackName != nil {
+			debug.Println("Stack: ", *stackName)
+			if status, updating := r.isStackUpdating(stackName); updating {
+				log.Printf("Skipping group %s because stack %s is in state %s\n",
+					asgName, *stackName, status)
+				continue
+			}
+		}
+
+		log.Printf("Enabling group %s for processing because its tags, the "+
 			"currently configured  filtering mode (%s) and tag filters are aligned\n",
 			asgName, r.conf.TagFilteringMode)
 		asgs = append(asgs, autoScalingGroup{
@@ -349,7 +450,7 @@ func (r *region) scanForEnabledAutoScalingGroups() {
 		&autoscaling.DescribeAutoScalingGroupsInput{},
 		func(page *autoscaling.DescribeAutoScalingGroupsOutput, lastPage bool) bool {
 			pageNum++
-			logger.Println("Processing page", pageNum, "of DescribeAutoScalingGroupsPages for", r.name)
+			debug.Println("Processing page", pageNum, "of DescribeAutoScalingGroupsPages for", r.name, "lastPage is", lastPage)
 			matchingAsgs := r.findMatchingASGsInPageOfResults(page.AutoScalingGroups, r.tagsToFilterASGsBy)
 			r.enabledASGs = append(r.enabledASGs, matchingAsgs...)
 			return true
@@ -357,7 +458,7 @@ func (r *region) scanForEnabledAutoScalingGroups() {
 	)
 
 	if err != nil {
-		logger.Println("Failed to describe AutoScalingGroups in", r.name, err.Error())
+		log.Println("Failed to describe AutoScalingGroups in", r.name, err.Error())
 	}
 
 }
@@ -370,12 +471,113 @@ func (r *region) hasEnabledAutoScalingGroups() bool {
 
 func (r *region) processEnabledAutoScalingGroups() {
 	for _, asg := range r.enabledASGs {
-		asg.terminationMethod = r.conf.InstanceTerminationMethod
+
+		// Pass default configs to the group
+		asg.config = r.conf.AutoScalingConfig
+		asg.autospotting = r.autospotting
+
 		r.wg.Add(1)
 		go func(a autoScalingGroup) {
-			a.process()
+			action := a.cronEventAction()
+			action.run()
+			a.resumeProcesses()
 			r.wg.Done()
 		}(asg)
 	}
 	r.wg.Wait()
+}
+
+func (r *region) findEnabledASGByName(name string) *autoScalingGroup {
+	for _, asg := range r.enabledASGs {
+		if asg.name == name {
+			return &asg
+		}
+	}
+	return nil
+}
+
+func (r *region) sqsSendMessageOnInstanceLaunch(asgName, instanceID, instanceState *string, instanceLifecycle string) error {
+	inputJSON := "{\"version\":\"0\",\"id\":\"890abcde-f123-4567-890a-bcdef1234567\"," +
+		"\"detail-type\":\"EC2 Instance State-change Notification\",\"source\":\"aws.events\"," +
+		"\"account\":\"\",\"time\":\"" + time.Now().Format(time.RFC3339) + "\"," +
+		"\"region\":\"" + r.name + "\"," +
+		"\"resources\":[\"arn:aws:events:us-east-1:123456789012:rule/SampleRule\"]," +
+		"\"detail\":" +
+		"{\"instance-id\":\"" + *instanceID + "\",\"state\":\"" + *instanceState + "\"}" + "}"
+
+	svc := r.services.sqs
+
+	groupID := fmt.Sprintf("%s-%s", r.name, *asgName)
+	// truncate to 125 characters, fixing #470
+	groupID = groupID[0:min(len(groupID), 125)]
+
+	// replace whitespaces with dashes, fixing #494
+	groupID = strings.ReplaceAll(groupID, " ", "-")
+
+	_, err := svc.SendMessage(
+		&sqs.SendMessageInput{
+			MessageBody:    &inputJSON,
+			MessageGroupId: aws.String(groupID),
+			QueueUrl:       &r.conf.SQSQueueURL,
+		})
+
+	if err != nil {
+		log.Printf("%s Error sending %s instance %s launch event message "+
+			"to the SQS Queue %s: %s", r.name, instanceLifecycle, *instanceID, r.conf.SQSQueueURL, err)
+		return err
+	}
+
+	log.Printf("%s Successfully sent %s instance %s launch event message "+
+		"to the SQS Queue %s", r.name, instanceLifecycle, *instanceID, r.conf.SQSQueueURL)
+
+	return nil
+}
+
+func (r *region) sqsDeleteMessage(instanceID *string, instanceLifecycle string) error {
+	svc := r.services.sqs
+
+	_, err := svc.DeleteMessage(
+		&sqs.DeleteMessageInput{
+			QueueUrl:      &r.conf.SQSQueueURL,
+			ReceiptHandle: &r.conf.sqsReceiptHandle,
+		})
+	if err != nil {
+		log.Printf("%s Error deleting %s instance %s launch event message "+
+			"from the SQS Queue %s: %s", r.name, instanceLifecycle, *instanceID, r.conf.SQSQueueURL, err)
+		return err
+	}
+
+	log.Printf("%s Successfully deleted spot instance %s launch event message "+
+		"from the SQS Queue %s", r.name, *instanceID, r.conf.SQSQueueURL)
+
+	return nil
+
+}
+
+func (r *region) calculateSavings() float64 {
+	savings := 0.0
+	r.services.connect(r.name, r.conf.MainRegion)
+
+	log.Println("Scanning full instance information in", r.name)
+	r.determineInstanceTypeInformation(r.conf)
+
+	log.Println("Scanning instances in", r.name)
+	err := r.scanInstances()
+	if err != nil {
+		log.Printf("Failed to scan instances in %s error: %s\n", r.name, err)
+	}
+
+	log.Println("Calculating AutoSpotting savings in", r.name)
+
+	for inst := range r.instances.instances() {
+
+		if inst.isSpot() && inst.isLaunchedByAutoSpotting() {
+			is := inst.getSavings()
+			log.Printf("Found AutoSpotting instance %s(%s) in %s with hourly savings %f\n",
+				*inst.InstanceId, *inst.InstanceType, r.name, is)
+			savings += is
+		}
+	}
+	log.Printf("Total savings in %s: %f\n", r.name, savings)
+	return savings
 }

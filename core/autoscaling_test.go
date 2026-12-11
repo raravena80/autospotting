@@ -1,3 +1,6 @@
+// Copyright (c) 2016-2022 Cristian Măgherușan-Stanciu
+// Licensed under the Open Software License version 3.0
+
 package autospotting
 
 import (
@@ -6,908 +9,10 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/service/autoscaling"
 	"github.com/aws/aws-sdk-go/service/ec2"
 )
-
-func TestGetTagValue(t *testing.T) {
-
-	tests := []struct {
-		name     string
-		asgTags  []*autoscaling.TagDescription
-		tagKey   string
-		expected *string
-	}{
-		{name: "Tag can't be found in ASG (no tags)",
-			asgTags:  []*autoscaling.TagDescription{},
-			tagKey:   "spot-enabled",
-			expected: nil,
-		},
-		{name: "Tag can't be found in ASG (many tags)",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String("env"),
-					Value: aws.String("prod"),
-				},
-			},
-			tagKey:   "spot-enabled",
-			expected: nil,
-		},
-		{name: "Tag can be found in ASG (many tags)",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String("env"),
-					Value: aws.String("prod"),
-				},
-				{
-					Key:   aws.String("spot-enabled"),
-					Value: aws.String("true"),
-				},
-			},
-			tagKey:   "spot-enabled",
-			expected: aws.String("true"),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := autoScalingGroup{Group: &autoscaling.Group{}}
-			a.Tags = tt.asgTags
-			retValue := a.getTagValue(tt.tagKey)
-			if tt.expected == nil && retValue != tt.expected {
-				t.Errorf("getTagValue received for %s: %s expected %s", tt.tagKey, *retValue, *tt.expected)
-			} else if tt.expected != nil && *retValue != *tt.expected {
-				t.Errorf("getTagValue received for %s: %s expected %s", tt.tagKey, *retValue, *tt.expected)
-			}
-		})
-	}
-}
-
-func TestLoadConfOnDemand(t *testing.T) {
-	tests := []struct {
-		name            string
-		asgTags         []*autoscaling.TagDescription
-		asgInstances    instances
-		maxSize         *int64
-		numberExpected  int64
-		loadingExpected bool
-	}{
-		{name: "ASG does not have any conf tags",
-			asgTags:         []*autoscaling.TagDescription{},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Percentage value not a number",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("text"),
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Percentage value out of range (0-100)",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("142.2"),
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Percentage value out of range - negative (0-100)",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("-22"),
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Percentage equals 0.00%",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("0"),
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {}},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  0,
-			loadingExpected: true,
-		},
-		{name: "Percentage equals 33.0%",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("33.0"),
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  1,
-			loadingExpected: true,
-		},
-		{name: "Percentage equals 75.0%",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("75.0"),
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  2,
-			loadingExpected: true,
-		},
-		{name: "Percentage equals 100.0%",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("100.0"),
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  3,
-			loadingExpected: true,
-		},
-		{name: "Number passed is text",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandNumberLong),
-					Value: aws.String("text"),
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Number passed is an invalid integer",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandNumberLong),
-					Value: aws.String("2.5"),
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Number passed out of range (negative)",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandNumberLong),
-					Value: aws.String("-7"),
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Number superior to ASG size",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandNumberLong),
-					Value: aws.String("50"),
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Number is valid 1",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandNumberLong),
-					Value: aws.String("1"),
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  1,
-			loadingExpected: true,
-		},
-		{name: "Number has priority on percentage value",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("75"),
-				},
-				{
-					Key:   aws.String(OnDemandNumberLong),
-					Value: aws.String("2"),
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-					"id-4": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  2,
-			loadingExpected: true,
-		},
-		{name: "Number is invalid so percentage value is used",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("75"),
-				},
-				{
-					Key:   aws.String(OnDemandNumberLong),
-					Value: aws.String("-2"),
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-					"id-4": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  3,
-			loadingExpected: true,
-		},
-		{name: "Both number and percentage are invalid",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("-75"),
-				},
-				{
-					Key:   aws.String(OnDemandNumberLong),
-					Value: aws.String("200"),
-				},
-			},
-			maxSize:         aws.Int64(10),
-			asgInstances:    makeInstances(),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := autoScalingGroup{Group: &autoscaling.Group{}}
-			a.Tags = tt.asgTags
-			a.instances = tt.asgInstances
-			a.MaxSize = tt.maxSize
-			done := a.loadConfOnDemand()
-			if tt.loadingExpected != done {
-				t.Errorf("loadConfOnDemand returned: %t expected %t", done, tt.loadingExpected)
-			} else if tt.numberExpected != a.minOnDemand {
-				t.Errorf("loadConfOnDemand, minOnDemand value received %d, expected %d",
-					a.minOnDemand, tt.numberExpected)
-			}
-		})
-	}
-}
-
-func TestLoadDefaultConf(t *testing.T) {
-	tests := []struct {
-		name            string
-		asgInstances    instances
-		region          *region
-		maxSize         *int64
-		numberExpected  int64
-		loadingExpected bool
-	}{
-		{name: "No configuration given",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     0,
-					MinOnDemandPercentage: 0.0,
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Percentage value out of range (0-100)",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     0,
-					MinOnDemandPercentage: 142.2,
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Percentage value out of range - negative (0-100)",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     0,
-					MinOnDemandPercentage: -22.2,
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Percentage equals 33.0%",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     0,
-					MinOnDemandPercentage: 33.0,
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  1,
-			loadingExpected: true,
-		},
-		{name: "Percentage equals 75.0%",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     0,
-					MinOnDemandPercentage: 75.0,
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  2,
-			loadingExpected: true,
-		},
-		{name: "Percentage equals 100.0%",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     0,
-					MinOnDemandPercentage: 100,
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  3,
-			loadingExpected: true,
-		},
-		{name: "Number passed out of range (negative)",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     -4,
-					MinOnDemandPercentage: 0,
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Number superior to ASG size",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     50,
-					MinOnDemandPercentage: 0,
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-		{name: "Number is valid 1",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     1,
-					MinOnDemandPercentage: 0,
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  1,
-			loadingExpected: true,
-		},
-		{name: "Number has priority on percentage value",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     2,
-					MinOnDemandPercentage: 75,
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-					"id-4": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  2,
-			loadingExpected: true,
-		},
-		{name: "Number is invalid so percentage value is used",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     -20,
-					MinOnDemandPercentage: 75.0,
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-					"id-4": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			numberExpected:  3,
-			loadingExpected: true,
-		},
-		{name: "Both number and percentage are invalid",
-			region: &region{
-				conf: &Config{
-					MinOnDemandNumber:     -10,
-					MinOnDemandPercentage: 142.2,
-				},
-			},
-			maxSize:         aws.Int64(10),
-			asgInstances:    makeInstances(),
-			numberExpected:  DefaultMinOnDemandValue,
-			loadingExpected: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := autoScalingGroup{Group: &autoscaling.Group{}}
-			a.instances = tt.asgInstances
-			a.MaxSize = tt.maxSize
-			a.region = tt.region
-			done := a.loadDefaultConfig()
-			if tt.loadingExpected != done {
-				t.Errorf("loadDefaultConfig returned: %t expected %t", done, tt.loadingExpected)
-			} else if tt.numberExpected != a.minOnDemand {
-				t.Errorf("loadDefaultConfig, minOnDemand value received %d, expected %d",
-					a.minOnDemand, tt.numberExpected)
-			}
-		})
-	}
-}
-
-func TestLoadConfigFromTags(t *testing.T) {
-	tests := []struct {
-		name            string
-		asgTags         []*autoscaling.TagDescription
-		asgInstances    instances
-		maxSize         *int64
-		loadingExpected bool
-	}{
-		{name: "Percentage value not a number",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("text"),
-				},
-				{
-					Key:   aws.String(BiddingPolicyTag),
-					Value: aws.String("Autospotting"),
-				},
-				{
-					Key:   aws.String(SpotPriceBufferPercentageTag),
-					Value: aws.String("-15.0"),
-				},
-			},
-			asgInstances:    makeInstances(),
-			maxSize:         aws.Int64(10),
-			loadingExpected: false,
-		},
-		{name: "Number is invalid so percentage value is used",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(OnDemandPercentageTag),
-					Value: aws.String("75"),
-				},
-				{
-					Key:   aws.String(OnDemandNumberLong),
-					Value: aws.String("-2"),
-				},
-				{
-					Key:   aws.String(BiddingPolicyTag),
-					Value: aws.String("normal"),
-				},
-				{
-					Key:   aws.String(SpotPriceBufferPercentageTag),
-					Value: aws.String("15.0"),
-				},
-			},
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {},
-					"id-2": {},
-					"id-3": {},
-					"id-4": {},
-				},
-			),
-			maxSize:         aws.Int64(10),
-			loadingExpected: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := &Config{
-				BiddingPolicy:             "normal",
-				SpotPriceBufferPercentage: 10.0,
-			}
-			a := autoScalingGroup{Group: &autoscaling.Group{},
-				region: &region{
-					name: "us-east-1",
-					conf: cfg,
-				},
-			}
-			a.Tags = tt.asgTags
-			a.instances = tt.asgInstances
-			a.MaxSize = tt.maxSize
-
-			done := a.loadConfigFromTags()
-			if tt.loadingExpected != done {
-				t.Errorf("loadConfigFromTags returned: %t expected %t", done, tt.loadingExpected)
-			}
-		})
-	}
-}
-
-func TestLoadSpotPriceBufferPercentage(t *testing.T) {
-	tests := []struct {
-		tagValue        *string
-		loadingExpected bool
-		valueExpected   float64
-	}{
-		{
-			tagValue:        aws.String("5.0"),
-			valueExpected:   5.0,
-			loadingExpected: true,
-		},
-		{
-			tagValue:        aws.String("TEST"),
-			valueExpected:   10.0,
-			loadingExpected: false,
-		},
-		{
-			tagValue:        aws.String("-10.0"),
-			valueExpected:   10.0,
-			loadingExpected: false,
-		},
-	}
-	for _, tt := range tests {
-		a := autoScalingGroup{Group: &autoscaling.Group{}}
-		value, loading := a.loadSpotPriceBufferPercentage(tt.tagValue)
-
-		if value != tt.valueExpected || loading != tt.loadingExpected {
-			t.Errorf("LoadBiddingPolicy returned: %f, expected: %f", value, tt.valueExpected)
-		}
-
-	}
-}
-
-func TestLoadBiddingPolicy(t *testing.T) {
-	tests := []struct {
-		name          string
-		tagValue      *string
-		valueExpected string
-	}{
-		{name: "Loading a false tag",
-			tagValue:      aws.String("aggressive"),
-			valueExpected: "aggressive",
-		},
-		{name: "Loading a true tag",
-			tagValue:      aws.String("normal"),
-			valueExpected: "normal",
-		},
-		{name: "Loading a fake tag",
-			tagValue:      aws.String("autospotting"),
-			valueExpected: "normal",
-		},
-	}
-	for _, tt := range tests {
-		a := autoScalingGroup{Group: &autoscaling.Group{}}
-		value, _ := a.loadBiddingPolicy(tt.tagValue)
-
-		if value != tt.valueExpected {
-			t.Errorf("LoadBiddingPolicy returned: %s, expected: %s", value, tt.valueExpected)
-		}
-
-	}
-}
-
-func TestLoadConfSpot(t *testing.T) {
-	tests := []struct {
-		name            string
-		asgTags         []*autoscaling.TagDescription
-		loadingExpected bool
-		valueExpected   string
-	}{
-		{name: "Loading a fake tag",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-			},
-			loadingExpected: false,
-			valueExpected:   "normal",
-		},
-		{name: "Loading a false tag",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(BiddingPolicyTag),
-					Value: aws.String("aggressive"),
-				},
-			},
-			loadingExpected: true,
-			valueExpected:   "aggressive",
-		},
-		{name: "Loading a true tag",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(BiddingPolicyTag),
-					Value: aws.String("normal"),
-				},
-			},
-			loadingExpected: false,
-			valueExpected:   "normal",
-		},
-	}
-	for _, tt := range tests {
-		cfg := &Config{
-			BiddingPolicy: "normal",
-		}
-		a := autoScalingGroup{Group: &autoscaling.Group{},
-			region: &region{
-				name: "us-east-1",
-				conf: cfg,
-			},
-		}
-		a.Tags = tt.asgTags
-		done := a.loadConfSpot()
-		if tt.loadingExpected != done {
-			t.Errorf("LoadSpotConf retured: %t expected %t", done, tt.loadingExpected)
-		} else if tt.valueExpected != a.region.conf.BiddingPolicy {
-			t.Errorf("LoadSpotConf loaded: %s expected %s", a.region.conf.BiddingPolicy, tt.valueExpected)
-		}
-
-	}
-}
-
-func TestLoadConfSpotPrice(t *testing.T) {
-	tests := []struct {
-		name            string
-		asgTags         []*autoscaling.TagDescription
-		loadingExpected bool
-		valueExpected   float64
-	}{
-		{name: "Loading a fake tag",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-			},
-			loadingExpected: false,
-			valueExpected:   10.0,
-		},
-		{name: "Loading the right tag",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(SpotPriceBufferPercentageTag),
-					Value: aws.String("15.0"),
-				},
-			},
-			loadingExpected: true,
-			valueExpected:   15.0,
-		},
-		{name: "Loading a false tag",
-			asgTags: []*autoscaling.TagDescription{
-				{
-					Key:   aws.String("Name"),
-					Value: aws.String("asg-test"),
-				},
-				{
-					Key:   aws.String(SpotPriceBufferPercentageTag),
-					Value: aws.String("-50.0"),
-				},
-			},
-			loadingExpected: false,
-			valueExpected:   10.0,
-		},
-	}
-	for _, tt := range tests {
-		cfg := &Config{
-			SpotPriceBufferPercentage: 10.0,
-		}
-		a := autoScalingGroup{Group: &autoscaling.Group{},
-			region: &region{
-				name: "us-east-1",
-				conf: cfg,
-			},
-		}
-		a.Tags = tt.asgTags
-		done := a.loadConfSpotPrice()
-		if tt.loadingExpected != done {
-			t.Errorf("LoadSpotConf retured: %t expected %t", done, tt.loadingExpected)
-		} else if tt.valueExpected != a.region.conf.SpotPriceBufferPercentage {
-			t.Errorf("LoadSpotConf loaded: %f expected %f", a.region.conf.SpotPriceBufferPercentage, tt.valueExpected)
-		}
-
-	}
-}
 
 func TestAlreadyRunningInstanceCount(t *testing.T) {
 	tests := []struct {
@@ -915,7 +20,7 @@ func TestAlreadyRunningInstanceCount(t *testing.T) {
 		asgName          string
 		asgInstances     instances
 		spot             bool
-		availabilityZone string
+		availabilityZone *string
 		expectedCount    int64
 		expectedTotal    int64
 	}{
@@ -923,250 +28,250 @@ func TestAlreadyRunningInstanceCount(t *testing.T) {
 			asgName:          "test-asg",
 			asgInstances:     makeInstances(),
 			spot:             true,
-			availabilityZone: "",
+			availabilityZone: nil,
 			expectedCount:    0,
 			expectedTotal:    0,
 		},
 		{name: "ASG has no 'running' instance but has some",
 			asgName: "test-asg",
 			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
+				instanceMap{
 					"id-1": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
+							InstanceLifecycle: aws.String(Spot),
 						},
 					},
 				},
 			),
 			spot:             true,
-			availabilityZone: "",
+			availabilityZone: nil,
 			expectedCount:    0,
 			expectedTotal:    0,
 		},
 		{name: "ASG has no 'running' spot instances but has some",
 			asgName: "test-asg",
 			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
+				instanceMap{
 					"id-1": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("on-demand"),
+							InstanceLifecycle: aws.String(OnDemand),
 						},
 					},
 					"id-2": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("on-demand"),
+							InstanceLifecycle: aws.String(OnDemand),
 						},
 					},
 				},
 			),
 			spot:             true,
-			availabilityZone: "",
+			availabilityZone: nil,
 			expectedCount:    0,
 			expectedTotal:    2,
 		},
 		{name: "ASG has no 'running' on-demand instances but has some",
 			asgName: "test-asg",
 			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
+				instanceMap{
 					"id-1": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
+							InstanceLifecycle: aws.String(Spot),
 						},
 					},
 					"id-2": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("spot"),
+							InstanceLifecycle: aws.String(Spot),
 						},
 					},
 				},
 			),
 			spot:             false,
-			availabilityZone: "",
+			availabilityZone: nil,
 			expectedCount:    0,
 			expectedTotal:    2,
 		},
 		{name: "ASG has no 'running' on-demand instances in the AZ",
 			asgName: "test-asg",
 			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
+				instanceMap{
 					"id-1": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("on-demand"),
+							InstanceLifecycle: aws.String(OnDemand),
 						},
 					},
 					"id-2": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("on-demand"),
+							InstanceLifecycle: aws.String(OnDemand),
 						},
 					},
 				},
 			),
 			spot:             false,
-			availabilityZone: "eu-west-1c",
+			availabilityZone: aws.String("eu-west-1c"),
 			expectedCount:    0,
 			expectedTotal:    2,
 		},
 		{name: "ASG has some 'running' on-demand instances in the AZ",
 			asgName: "test-asg",
 			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
+				instanceMap{
 					"id-1": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("on-demand"),
+							InstanceLifecycle: aws.String(OnDemand),
 						},
 					},
 					"id-2": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("on-demand"),
+							InstanceLifecycle: aws.String(OnDemand),
 						},
 					},
 				},
 			),
 			spot:             false,
-			availabilityZone: "eu-west-1b",
+			availabilityZone: aws.String("eu-west-1b"),
 			expectedCount:    1,
 			expectedTotal:    2,
 		},
 		{name: "ASG has no 'running' spot instances in the AZ",
 			asgName: "test-asg",
 			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
+				instanceMap{
 					"id-1": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
+							InstanceLifecycle: aws.String(Spot),
 						},
 					},
 					"id-2": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("spot"),
+							InstanceLifecycle: aws.String(Spot),
 						},
 					},
 				},
 			),
 			spot:             true,
-			availabilityZone: "eu-west-1c",
+			availabilityZone: aws.String("eu-west-1c"),
 			expectedCount:    0,
 			expectedTotal:    2,
 		},
 		{name: "ASG has some 'running' spot instances in any AZ",
 			asgName: "test-asg",
 			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
+				instanceMap{
 					"id-1": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
+							InstanceLifecycle: aws.String(Spot),
 						},
 					},
 					"id-2": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("spot"),
+							InstanceLifecycle: aws.String(Spot),
 						},
 					},
 				},
 			),
 			spot:             true,
-			availabilityZone: "",
+			availabilityZone: nil,
 			expectedCount:    2,
 			expectedTotal:    2,
 		},
 		{name: "ASG has no 'running' spot instances in any AZ",
 			asgName: "test-asg",
 			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
+				instanceMap{
 					"id-1": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameShuttingDown)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
+							InstanceLifecycle: aws.String(Spot),
 						},
 					},
 					"id-2": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("on-demand"),
+							InstanceLifecycle: aws.String(OnDemand),
 						},
 					},
 				},
 			),
 			spot:             true,
-			availabilityZone: "",
+			availabilityZone: nil,
 			expectedCount:    0,
 			expectedTotal:    1,
 		},
 		{name: "ASG has some 'running' on-demand instances in any AZ",
 			asgName: "test-asg",
 			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
+				instanceMap{
 					"id-1": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
+							InstanceLifecycle: aws.String(Spot),
 						},
 					},
 					"id-2": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("on-demand"),
+							InstanceLifecycle: aws.String(OnDemand),
 						},
 					},
 				},
 			),
 			spot:             false,
-			availabilityZone: "",
+			availabilityZone: nil,
 			expectedCount:    1,
 			expectedTotal:    2,
 		},
 		{name: "ASG has no 'running' on-demand instances in any AZ",
 			asgName: "test-asg",
 			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
+				instanceMap{
 					"id-1": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
+							InstanceLifecycle: aws.String(Spot),
 						},
 					},
 					"id-2": {
 						Instance: &ec2.Instance{
 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("on-demand"),
+							InstanceLifecycle: aws.String(OnDemand),
 						},
 					},
 				},
 			),
 			spot:             false,
-			availabilityZone: "",
+			availabilityZone: nil,
 			expectedCount:    0,
 			expectedTotal:    1,
 		},
@@ -1189,451 +294,316 @@ func TestAlreadyRunningInstanceCount(t *testing.T) {
 	}
 }
 
-func TestNeedReplaceOnDemandInstances(t *testing.T) {
-	tests := []struct {
-		name            string
-		asgInstances    instances
-		minOnDemand     int64
-		desiredCapacity *int64
-		expectedRun     bool
-		regionASG       *region
-	}{
-		{name: "ASG has no instance at all - 1 on-demand required",
-			asgInstances:    makeInstances(),
-			minOnDemand:     1,
-			desiredCapacity: aws.Int64(0),
-			expectedRun:     false,
-		},
-		{name: "ASG has no instance at all - 0 on-demand required",
-			asgInstances:    makeInstances(),
-			minOnDemand:     0,
-			desiredCapacity: aws.Int64(0),
-			expectedRun:     false,
-		},
-		{name: "ASG has no instance running - 1 on-demand required",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameShuttingDown)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"id-2": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameShuttingDown)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("on-demand"),
-						},
-					},
-				},
-			),
-			minOnDemand:     1,
-			desiredCapacity: aws.Int64(0),
-			expectedRun:     false,
-		},
-		{name: "ASG has no instance running - 0 on-demand required",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameShuttingDown)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"id-2": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameShuttingDown)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("on-demand"),
-						},
-					},
-				},
-			),
-			minOnDemand:     0,
-			desiredCapacity: aws.Int64(0),
-			expectedRun:     false,
-		},
-		{name: "ASG has not the required on-demand running",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {
-						Instance: &ec2.Instance{
-							InstanceId:        aws.String("id-1"),
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-						region: &region{
-							name: "test-region",
-							services: connections{
-								ec2: &mockEC2{},
-							},
-						},
-					},
-					"id-2": {
-						Instance: &ec2.Instance{
-							InstanceId:        aws.String("id-2"),
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("on-demand"),
-						},
-					},
-				},
-			),
-			minOnDemand:     2,
-			desiredCapacity: aws.Int64(0),
-			expectedRun:     false,
-			regionASG: &region{
-				name: "regionTest",
-				services: connections{
-					autoScaling: mockASG{},
-				},
-				conf: &Config{},
-			},
-		},
-		{name: "ASG has just enough on-demand instances running",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"id-2": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("on-demand"),
-						},
-					},
-				},
-			),
-			minOnDemand:     1,
-			desiredCapacity: aws.Int64(0),
-			expectedRun:     false,
-		},
-		{name: "ASG has only one remaining instance, less than enough on-demand",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-				},
-			),
-			minOnDemand:     1,
-			desiredCapacity: aws.Int64(1),
-			expectedRun:     false,
-		},
-		{name: "ASG has more than enough on-demand instances running but not desired capacity",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("on-demand"),
-						},
-					},
-					"id-2": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("on-demand"),
-						},
-					},
-				},
-			),
-			minOnDemand:     1,
-			desiredCapacity: aws.Int64(1),
-			expectedRun:     true,
-		},
-		{name: "ASG has more than enough on-demand instances running and desired capacity",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("on-demand"),
-						},
-					},
-					"id-2": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("on-demand"),
-						},
-					},
-				},
-			),
-			minOnDemand:     1,
-			desiredCapacity: aws.Int64(4),
-			expectedRun:     true,
-		},
-		{name: "ASG has on-demand instances equal to the min on-demand number",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"id-1": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
-							InstanceLifecycle: aws.String("on-demand"),
-						},
-					},
-					"id-2": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-				},
-			),
-			minOnDemand:     1,
-			desiredCapacity: aws.Int64(2),
-			expectedRun:     false,
-		},
-	}
+// func TestNeedReplaceOnDemandInstances(t *testing.T) {
+// 	tests := []struct {
+// 		name            string
+// 		asgInstances    instances
+// 		minOnDemand     int64
+// 		desiredCapacity *int64
+// 		expectedRun     bool
+// 		regionASG       *region
+// 	}{
+// 		{name: "ASG has no instance at all - 1 on-demand required",
+// 			asgInstances:    makeInstances(),
+// 			minOnDemand:     1,
+// 			desiredCapacity: aws.Int64(0),
+// 			expectedRun:     true,
+// 		},
+// 		{name: "ASG has no instance at all - 0 on-demand required",
+// 			asgInstances:    makeInstances(),
+// 			minOnDemand:     0,
+// 			desiredCapacity: aws.Int64(0),
+// 			expectedRun:     true,
+// 		},
+// 		{name: "ASG has no instance running - 1 on-demand required",
+// 			asgInstances: makeInstancesWithCatalog(
+// 				instanceMap{
+// 					"id-1": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameShuttingDown)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(Spot),
+// 						},
+// 					},
+// 					"id-2": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameShuttingDown)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(OnDemand),
+// 						},
+// 					},
+// 				},
+// 			),
+// 			minOnDemand:     1,
+// 			desiredCapacity: aws.Int64(0),
+// 			expectedRun:     true,
+// 		},
+// 		{name: "ASG has no instance running - 0 on-demand required",
+// 			asgInstances: makeInstancesWithCatalog(
+// 				instanceMap{
+// 					"id-1": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameShuttingDown)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(Spot),
+// 						},
+// 					},
+// 					"id-2": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameShuttingDown)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(OnDemand),
+// 						},
+// 					},
+// 				},
+// 			),
+// 			minOnDemand:     0,
+// 			desiredCapacity: aws.Int64(0),
+// 			expectedRun:     true,
+// 		},
+// 		{name: "ASG has not the required on-demand running",
+// 			asgInstances: makeInstancesWithCatalog(
+// 				instanceMap{
+// 					"id-1": {
+// 						Instance: &ec2.Instance{
+// 							InstanceId:        aws.String("id-1"),
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(Spot),
+// 						},
+// 						region: &region{
+// 							name: "test-region",
+// 							services: connections{
+// 								ec2: &mockEC2{},
+// 							},
+// 						},
+// 					},
+// 					"id-2": {
+// 						Instance: &ec2.Instance{
+// 							InstanceId:        aws.String("id-2"),
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(OnDemand),
+// 						},
+// 					},
+// 				},
+// 			),
+// 			minOnDemand:     2,
+// 			desiredCapacity: aws.Int64(0),
+// 			expectedRun:     false,
+// 			regionASG: &region{
+// 				name: "regionTest",
+// 				services: connections{
+// 					autoScaling: mockASG{},
+// 				},
+// 				conf: &Config{},
+// 			},
+// 		},
+// 		{name: "ASG has just enough on-demand instances running",
+// 			asgInstances: makeInstancesWithCatalog(
+// 				instanceMap{
+// 					"id-1": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(Spot),
+// 						},
+// 					},
+// 					"id-2": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
+// 							InstanceLifecycle: aws.String(OnDemand),
+// 						},
+// 					},
+// 				},
+// 			),
+// 			minOnDemand:     1,
+// 			desiredCapacity: aws.Int64(0),
+// 			expectedRun:     false,
+// 		},
+// 		{name: "ASG has only one remaining instance, less than enough on-demand",
+// 			asgInstances: makeInstancesWithCatalog(
+// 				instanceMap{
+// 					"id-1": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(Spot),
+// 						},
+// 					},
+// 				},
+// 			),
+// 			minOnDemand:     1,
+// 			desiredCapacity: aws.Int64(1),
+// 			expectedRun:     false,
+// 		},
+// 		{name: "ASG has more than enough on-demand instances running but not desired capacity",
+// 			asgInstances: makeInstancesWithCatalog(
+// 				instanceMap{
+// 					"id-1": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(OnDemand),
+// 						},
+// 					},
+// 					"id-2": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
+// 							InstanceLifecycle: aws.String(OnDemand),
+// 						},
+// 					},
+// 				},
+// 			),
+// 			minOnDemand:     1,
+// 			desiredCapacity: aws.Int64(1),
+// 			expectedRun:     true,
+// 		},
+// 		{name: "ASG has more than enough on-demand instances running and desired capacity",
+// 			asgInstances: makeInstancesWithCatalog(
+// 				instanceMap{
+// 					"id-1": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(OnDemand),
+// 						},
+// 					},
+// 					"id-2": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
+// 							InstanceLifecycle: aws.String(OnDemand),
+// 						},
+// 					},
+// 				},
+// 			),
+// 			minOnDemand:     1,
+// 			desiredCapacity: aws.Int64(4),
+// 			expectedRun:     true,
+// 		},
+// 		{name: "ASG has on-demand instances equal to the min on-demand number",
+// 			asgInstances: makeInstancesWithCatalog(
+// 				map[string]*instance{
+// 					"id-1": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1a")},
+// 							InstanceLifecycle: aws.String(OnDemand),
+// 						},
+// 					},
+// 					"id-2": {
+// 						Instance: &ec2.Instance{
+// 							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+// 							Placement:         &ec2.Placement{AvailabilityZone: aws.String("eu-west-1b")},
+// 							InstanceLifecycle: aws.String(Spot),
+// 						},
+// 					},
+// 				},
+// 			),
+// 			minOnDemand:     1,
+// 			desiredCapacity: aws.Int64(2),
+// 			expectedRun:     false,
+// 		},
+// 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := autoScalingGroup{Group: &autoscaling.Group{}}
-			a.name = "asg-test"
-			a.DesiredCapacity = tt.desiredCapacity
-			a.instances = tt.asgInstances
-			a.minOnDemand = tt.minOnDemand
-			a.region = tt.regionASG
-			shouldRun := a.needReplaceOnDemandInstances()
-			if tt.expectedRun != shouldRun {
-				t.Errorf("needReplaceOnDemandInstances returned: %t expected %t",
-					shouldRun, tt.expectedRun)
-			}
-		})
-	}
-}
+// 	for _, tt := range tests {
+// 		t.Run(tt.name, func(t *testing.T) {
+// 			a := autoScalingGroup{Group: &autoscaling.Group{}}
+// 			a.name = "asg-test"
+// 			a.DesiredCapacity = tt.desiredCapacity
+// 			a.instances = tt.asgInstances
+// 			a.minOnDemand = tt.minOnDemand
+// 			a.region = tt.regionASG
+// 			shouldRun := a.needReplaceOnDemandInstances(false)
+// 			if tt.expectedRun != shouldRun {
+// 				t.Errorf("needReplaceOnDemandInstances returned: %t expected %t",
+// 					shouldRun, tt.expectedRun)
+// 			}
+// 		})
+// 	}
+//}
 
-func TestDetachAndTerminateOnDemandInstance(t *testing.T) {
-	tests := []struct {
-		name         string
-		instancesASG instances
-		regionASG    *region
-		instanceID   *string
-		expected     error
-	}{
-		{name: "no err during detach nor terminate",
-			instancesASG: makeInstancesWithCatalog(
-				map[string]*instance{
-					"1": {
-						Instance: &ec2.Instance{
-							InstanceId: aws.String("1"),
-							State: &ec2.InstanceState{
-								Name: aws.String(ec2.InstanceStateNameRunning),
-							},
-						},
-						region: &region{
-							services: connections{
-								ec2: mockEC2{tierr: nil},
-							},
-						},
-					},
-				},
-			),
-			regionASG: &region{
-				name: "regionTest",
-				services: connections{
-					autoScaling: mockASG{dierr: nil},
-				},
-				conf: &Config{},
-			},
-			instanceID: aws.String("1"),
-			expected:   nil,
-		},
-		{name: "err during detach not during terminate",
-			instancesASG: makeInstancesWithCatalog(
-				map[string]*instance{
-					"1": {
-						Instance: &ec2.Instance{
-							InstanceId: aws.String("1"),
-							State: &ec2.InstanceState{
-								Name: aws.String(ec2.InstanceStateNameRunning),
-							},
-						},
-						region: &region{
-							services: connections{
-								ec2: mockEC2{tierr: nil},
-							},
-						},
-					},
-				},
-			),
-			regionASG: &region{
-				name: "regionTest",
-				services: connections{
-					autoScaling: mockASG{dierr: errors.New("detach")},
-				},
-				conf: &Config{},
-			},
-			instanceID: aws.String("1"),
-			expected:   errors.New("detach"),
-		},
-		{name: "no err during detach but error during terminate",
-			instancesASG: makeInstancesWithCatalog(
-				map[string]*instance{
-					"1": {
-						Instance: &ec2.Instance{
-							InstanceId: aws.String("1"),
-							State: &ec2.InstanceState{
-								Name: aws.String(ec2.InstanceStateNameRunning),
-							},
-						},
-						region: &region{
-							services: connections{
-								ec2: mockEC2{tierr: errors.New("terminate")},
-							},
-						},
-					},
-				},
-			),
-			regionASG: &region{
-				name: "regionTest",
-				services: connections{
-					autoScaling: mockASG{dierr: nil},
-				},
-				conf: &Config{},
-			},
-			instanceID: aws.String("1"),
-			expected:   errors.New("terminate"),
-		},
-		{name: "errors during detach and terminate",
-			instancesASG: makeInstancesWithCatalog(
-				map[string]*instance{
-					"1": {
-						Instance: &ec2.Instance{
-							InstanceId: aws.String("1"),
-							State: &ec2.InstanceState{
-								Name: aws.String(ec2.InstanceStateNameRunning),
-							},
-						},
-						region: &region{
-							services: connections{
-								ec2: mockEC2{tierr: errors.New("terminate")},
-							},
-						},
-					},
-				},
-			),
-			regionASG: &region{
-				name: "regionTest",
-				services: connections{
-					autoScaling: mockASG{dierr: errors.New("detach")},
-				},
-				conf: &Config{},
-			},
-			instanceID: aws.String("1"),
-			expected:   errors.New("detach"),
-		},
-	}
+// func TestTerminateInstanceInAutoScalingGroup(t *testing.T) {
+// 	tests := []struct {
+// 		name         string
+// 		instancesASG instances
+// 		regionASG    *region
+// 		instanceID   *string
+// 		expected     error
+// 	}{
+// 		{name: "no err during terminate",
+// 			instancesASG: makeInstancesWithCatalog(
+// 				map[string]*instance{
+// 					"1": {
+// 						Instance: &ec2.Instance{
+// 							InstanceId: aws.String("1"),
+// 							State: &ec2.InstanceState{
+// 								Name: aws.String(ec2.InstanceStateNameRunning),
+// 							},
+// 						},
+// 						region: &region{
+// 							services: connections{
+// 								ec2: mockEC2{},
+// 							},
+// 						},
+// 					},
+// 				},
+// 			),
+// 			regionASG: &region{
+// 				name: "regionTest",
+// 				services: connections{
+// 					autoScaling: mockASG{tiiasgerr: nil},
+// 				},
+// 				conf: &Config{},
+// 			},
+// 			instanceID: aws.String("1"),
+// 			expected:   nil,
+// 		},
+// 		{name: "errors during terminate",
+// 			instancesASG: makeInstancesWithCatalog(
+// 				map[string]*instance{
+// 					"1": {
+// 						Instance: &ec2.Instance{
+// 							InstanceId: aws.String("1"),
+// 							State: &ec2.InstanceState{
+// 								Name: aws.String(ec2.InstanceStateNameRunning),
+// 							},
+// 						},
+// 						region: &region{
+// 							services: connections{
+// 								ec2: mockEC2{},
+// 							},
+// 						},
+// 					},
+// 				},
+// 			),
+// 			regionASG: &region{
+// 				name: "regionTest",
+// 				services: connections{
+// 					autoScaling: mockASG{tiiasgerr: errors.New("terminate-asg")},
+// 				},
+// 				conf: &Config{},
+// 			},
+// 			instanceID: aws.String("1"),
+// 			expected:   errors.New("terminate-asg"),
+// 		},
+// 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := autoScalingGroup{
-				name:      "testASG",
-				region:    tt.regionASG,
-				instances: tt.instancesASG,
-			}
-			err := a.detachAndTerminateOnDemandInstance(tt.instanceID)
-			CheckErrors(t, err, tt.expected)
-		})
-	}
-}
-
-func TestTerminateInstanceInAutoScalingGroup(t *testing.T) {
-	tests := []struct {
-		name         string
-		instancesASG instances
-		regionASG    *region
-		instanceID   *string
-		expected     error
-	}{
-		{name: "no err during terminate",
-			instancesASG: makeInstancesWithCatalog(
-				map[string]*instance{
-					"1": {
-						Instance: &ec2.Instance{
-							InstanceId: aws.String("1"),
-							State: &ec2.InstanceState{
-								Name: aws.String(ec2.InstanceStateNameRunning),
-							},
-						},
-						region: &region{
-							services: connections{
-								ec2: mockEC2{},
-							},
-						},
-					},
-				},
-			),
-			regionASG: &region{
-				name: "regionTest",
-				services: connections{
-					autoScaling: mockASG{tiiasgerr: nil},
-				},
-				conf: &Config{},
-			},
-			instanceID: aws.String("1"),
-			expected:   nil,
-		},
-		{name: "errors during terminate",
-			instancesASG: makeInstancesWithCatalog(
-				map[string]*instance{
-					"1": {
-						Instance: &ec2.Instance{
-							InstanceId: aws.String("1"),
-							State: &ec2.InstanceState{
-								Name: aws.String(ec2.InstanceStateNameRunning),
-							},
-						},
-						region: &region{
-							services: connections{
-								ec2: mockEC2{},
-							},
-						},
-					},
-				},
-			),
-			regionASG: &region{
-				name: "regionTest",
-				services: connections{
-					autoScaling: mockASG{tiiasgerr: errors.New("terminate-asg")},
-				},
-				conf: &Config{},
-			},
-			instanceID: aws.String("1"),
-			expected:   errors.New("terminate-asg"),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := autoScalingGroup{
-				name:      "testASG",
-				region:    tt.regionASG,
-				instances: tt.instancesASG,
-			}
-			err := a.terminateInstanceInAutoScalingGroup(tt.instanceID)
-			CheckErrors(t, err, tt.expected)
-		})
-	}
-}
+// 	for _, tt := range tests {
+// 		t.Run(tt.name, func(t *testing.T) {
+// 			a := autoScalingGroup{
+// 				name:      "testASG",
+// 				region:    tt.regionASG,
+// 				instances: tt.instancesASG,
+// 			}
+// 			//			err := a.terminateInstanceInAutoScalingGroup(tt.instanceID, false, false)
+// 			CheckErrors(t, err, tt.expected)
+// 		})
+// 	}
+// }
 
 func TestAttachSpotInstance(t *testing.T) {
 	tests := []struct {
@@ -1646,7 +616,31 @@ func TestAttachSpotInstance(t *testing.T) {
 			regionASG: &region{
 				name: "regionTest",
 				services: connections{
-					autoScaling: mockASG{aierr: nil},
+					autoScaling: mockASG{
+						aierr: nil,
+						dasio: &autoscaling.DescribeAutoScalingInstancesOutput{
+							AutoScalingInstances: []*autoscaling.InstanceDetails{
+								{
+									LifecycleState: aws.String("InService"),
+								},
+							},
+						},
+					},
+					ec2: mockEC2{
+						dio: &ec2.DescribeInstancesOutput{
+							Reservations: []*ec2.Reservation{
+								{
+									Instances: []*ec2.Instance{
+										{
+											State: &ec2.InstanceState{
+												Name: aws.String("running"),
+											},
+										},
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 			instanceID: "1",
@@ -1656,21 +650,44 @@ func TestAttachSpotInstance(t *testing.T) {
 			regionASG: &region{
 				name: "regionTest",
 				services: connections{
-					autoScaling: mockASG{aierr: errors.New("attach")},
+					autoScaling: mockASG{
+						aierr: error(awserr.New("ValidationError", "Error", errors.New("attach"))),
+						// aierr: errors.New("attach"),
+					},
+					ec2: mockEC2{
+						dio: &ec2.DescribeInstancesOutput{
+							Reservations: []*ec2.Reservation{
+								{
+									Instances: []*ec2.Instance{
+										{
+											State: &ec2.InstanceState{
+												Name: aws.String("running"),
+											},
+										},
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 			instanceID: "1",
-			expected:   errors.New("attach"),
+			expected:   error(awserr.New("ValidationError", "Error", errors.New("attach"))),
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			a := autoScalingGroup{
-				name:   "testASG",
-				region: tt.regionASG,
-			}
-			err := a.attachSpotInstance(tt.instanceID)
-			CheckErrors(t, err, tt.expected)
+			// 	a := autoScalingGroup{
+			// 		name:   "testASG",
+			// 		region: tt.regionASG,
+			// 		Group: &autoscaling.Group{
+			// 			MaxSize:         aws.Int64(4),
+			// 			MinSize:         aws.Int64(2),
+			// 			DesiredCapacity: aws.Int64(3),
+			// 		},
+			// 	}
+			// 	err := a.attachSpotInstance(tt.instanceID, false)
+			// 	CheckErrors(t, err, tt.expected)
 		})
 	}
 }
@@ -1680,9 +697,37 @@ func TestLoadLaunchConfiguration(t *testing.T) {
 		name        string
 		nameLC      *string
 		regionASG   *region
+		groupLC     *launchConfiguration
 		expectedLC  *launchConfiguration
 		expectedErr error
 	}{
+		{name: "launch configuration already exists",
+			groupLC: &launchConfiguration{
+				LaunchConfiguration: &autoscaling.LaunchConfiguration{
+					LaunchConfigurationName: aws.String("foo"),
+				},
+			},
+			// nameLC: aws.String("foo"),
+			// regionASG: &region{
+			// 	services: connections{
+			// 		autoScaling: mockASG{
+			// 			dlco: &autoscaling.DescribeLaunchConfigurationsOutput{
+			// 				LaunchConfigurations: []*autoscaling.LaunchConfiguration{
+			// 					{
+			// 						LaunchConfigurationName: aws.String("foo"),
+			// 					},
+			// 				},
+			// 			},
+			// 		},
+			// 	},
+			// },
+			expectedErr: nil,
+			expectedLC: &launchConfiguration{
+				LaunchConfiguration: &autoscaling.LaunchConfiguration{
+					LaunchConfigurationName: aws.String("foo"),
+				},
+			},
+		},
 		{name: "nil launch configuration name",
 			nameLC: nil,
 			regionASG: &region{
@@ -1734,16 +779,15 @@ func TestLoadLaunchConfiguration(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			a := autoScalingGroup{
-
-				region: tt.regionASG,
+				launchConfiguration: tt.groupLC,
+				region:              tt.regionASG,
 				Group: &autoscaling.Group{
 					LaunchConfigurationName: tt.nameLC,
 				},
 			}
-			err := a.loadLaunchConfiguration()
-			lc := a.launchConfiguration
+			lc, err := a.loadLaunchConfiguration()
 
-			if !reflect.DeepEqual(tt.expectedErr, err) {
+			if !errorMatches(err, tt.expectedErr) {
 				t.Errorf("loadLaunchConfiguration received error status: %+v expected %+v",
 					err, tt.expectedErr)
 			}
@@ -1751,6 +795,143 @@ func TestLoadLaunchConfiguration(t *testing.T) {
 			if !reflect.DeepEqual(tt.expectedLC, lc) {
 				t.Errorf("loadLaunchConfiguration received: %+v expected %+v",
 					lc, tt.expectedLC)
+			}
+
+			if lc != a.launchConfiguration {
+				t.Errorf("loadLaunchConfiguration returned %+v but set member field launchConfiguration to %+v",
+					lc, a.launchConfiguration)
+			}
+		})
+	}
+}
+
+func TestLoadLaunchTemplate(t *testing.T) {
+	tests := []struct {
+		name        string
+		ltID        *string
+		ltVer       *int64
+		regionASG   *region
+		groupLT     *launchTemplate
+		expectedLT  *launchTemplate
+		expectedErr error
+	}{
+		{name: "launch template already exists",
+			groupLT: &launchTemplate{
+				LaunchTemplateVersion: &ec2.LaunchTemplateVersion{
+					LaunchTemplateId: aws.String("foo"),
+					VersionNumber:    aws.Int64(1),
+				},
+				Image: &ec2.Image{
+					ImageId: aws.String("bar"),
+				},
+			},
+			expectedErr: nil,
+			expectedLT: &launchTemplate{
+				LaunchTemplateVersion: &ec2.LaunchTemplateVersion{
+					LaunchTemplateId: aws.String("foo"),
+					VersionNumber:    aws.Int64(1),
+				},
+				Image: &ec2.Image{
+					ImageId: aws.String("bar"),
+				},
+			},
+		},
+		{name: "nil launch template name",
+			ltID:  nil,
+			ltVer: nil,
+			regionASG: &region{
+				services: connections{
+					ec2: mockEC2{
+						dltverr: nil},
+				},
+			},
+			expectedErr: errors.New("missing launch template"),
+			expectedLT:  nil,
+		},
+		{name: "no err during get launch template",
+			ltID:  aws.String("foo"),
+			ltVer: aws.Int64(1),
+			regionASG: &region{
+				services: connections{
+					ec2: mockEC2{
+						dltverr: nil,
+						dltvo: &ec2.DescribeLaunchTemplateVersionsOutput{
+							LaunchTemplateVersions: []*ec2.LaunchTemplateVersion{
+								{
+									LaunchTemplateId: aws.String("foo"),
+									VersionNumber:    aws.Int64(1),
+									LaunchTemplateData: &ec2.ResponseLaunchTemplateData{
+										ImageId: aws.String("bar"),
+									},
+								},
+							},
+						},
+						damierr: nil,
+						damio: &ec2.DescribeImagesOutput{
+							Images: []*ec2.Image{
+								{
+									ImageId: aws.String("bar"),
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedErr: nil,
+			expectedLT: &launchTemplate{
+				LaunchTemplateVersion: &ec2.LaunchTemplateVersion{
+					LaunchTemplateId: aws.String("foo"),
+					VersionNumber:    aws.Int64(1),
+					LaunchTemplateData: &ec2.ResponseLaunchTemplateData{
+						ImageId: aws.String("bar"),
+					},
+				},
+				Image: &ec2.Image{
+					ImageId: aws.String("bar"),
+				},
+			},
+		},
+		{name: "err during get launch template",
+			ltID:  aws.String("foo"),
+			ltVer: aws.Int64(1),
+			regionASG: &region{
+				services: connections{
+					ec2: mockEC2{
+						dltverr: errors.New("describe"),
+						dltvo:   nil,
+					},
+				},
+			},
+			expectedErr: errors.New("describe"),
+			expectedLT:  nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := autoScalingGroup{
+				launchTemplate: tt.groupLT,
+				region:         tt.regionASG,
+				Group: &autoscaling.Group{
+					LaunchTemplate: &autoscaling.LaunchTemplateSpecification{
+						LaunchTemplateId: tt.ltID,
+						Version:          aws.String("1"),
+					},
+				},
+			}
+			lt, err := a.loadLaunchTemplate()
+			if !errorMatches(err, tt.expectedErr) {
+				t.Errorf("loadLaunchConfiguration received error status: %+v expected %+v",
+					err, tt.expectedErr)
+			}
+
+			if !reflect.DeepEqual(tt.expectedLT, lt) {
+				t.Errorf("loadLaunchConfiguration received: %+v expected %+v",
+					lt, tt.expectedLT)
+			}
+
+			if lt != a.launchTemplate {
+				t.Errorf("loadLaunchConfiguration returned %+v but set member field launchConfiguration to %+v",
+					lt, a.launchConfiguration)
 			}
 		})
 	}
@@ -1803,23 +984,29 @@ func TestScanInstances(t *testing.T) {
 		name              string
 		ec2ASG            *autoscaling.Group
 		regionInstances   *region
-		expectedInstances map[string]*instance
+		expectedInstances instanceMap
 	}{
 		{name: "multiple instances to scan",
 			regionInstances: &region{
+				services: connections{
+					ec2: &mockEC2{
+						dio: &ec2.DescribeInstancesOutput{},
+					},
+				},
 				instances: makeInstancesWithCatalog(
-					map[string]*instance{
+					instanceMap{
 						"1": {
 							Instance: &ec2.Instance{
 								InstanceId: aws.String("1"),
 								Placement: &ec2.Placement{
 									AvailabilityZone: aws.String("az-1"),
 								},
-								InstanceLifecycle: aws.String("spot"),
+								InstanceLifecycle: aws.String(Spot),
 							},
 							typeInfo: instanceTypeInformation{
 								pricing: prices{
 									onDemand: 0.5,
+									premium:  0.0,
 									spot: map[string]float64{
 										"az-1": 0.1,
 										"az-2": 0.2,
@@ -1838,6 +1025,7 @@ func TestScanInstances(t *testing.T) {
 							typeInfo: instanceTypeInformation{
 								pricing: prices{
 									onDemand: 0.8,
+									premium:  0.0,
 									spot: map[string]float64{
 										"az-1": 0.4,
 										"az-2": 0.5,
@@ -1851,22 +1039,30 @@ func TestScanInstances(t *testing.T) {
 			},
 			ec2ASG: &autoscaling.Group{
 				Instances: []*autoscaling.Instance{
-					{InstanceId: aws.String("1")},
+					{
+						InstanceId:     aws.String("1"),
+						LifecycleState: aws.String("Running"),
+					},
 					{
 						InstanceId:           aws.String("2"),
 						ProtectedFromScaleIn: aws.Bool(true),
+						AvailabilityZone:     aws.String("1a"),
+						LifecycleState:       aws.String("Running"),
 					},
-					{InstanceId: aws.String("3")},
+					{
+						InstanceId:     aws.String("3"),
+						LifecycleState: aws.String("Running"),
+					},
 				},
 			},
-			expectedInstances: map[string]*instance{
+			expectedInstances: instanceMap{
 				"1": {
 					Instance: &ec2.Instance{
 						InstanceId: aws.String("1"),
 						Placement: &ec2.Placement{
 							AvailabilityZone: aws.String("az-1"),
 						},
-						InstanceLifecycle: aws.String("spot"),
+						InstanceLifecycle: aws.String(Spot),
 					},
 					typeInfo: instanceTypeInformation{
 						pricing: prices{
@@ -1929,788 +1125,13 @@ func TestScanInstances(t *testing.T) {
 	}
 }
 
-func TestGetOnDemandInstanceInAZ(t *testing.T) {
-	tests := []struct {
-		name         string
-		asgInstances instances
-		az           *string
-		expected     *instance
-	}{
-		{name: "ASG has no 'running' instance in AZ",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"spot-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"spot-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"ondemand-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-					"ondemand-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-				},
-			),
-			az: aws.String("1c"),
-		},
-		{name: "ASG has 'running' instance in AZ",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"spot-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"spot-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"ondemand-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-					"ondemand-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-				},
-			),
-			az: aws.String("1b"),
-			expected: &instance{
-				Instance: &ec2.Instance{
-					State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-					Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-					InstanceLifecycle: aws.String(""),
-				},
-			},
-		},
-		{name: "ASG has no instance in AZ",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"spot-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"spot-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"ondemand-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-					"ondemand-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-				},
-			),
-			az: aws.String("2a"),
-		},
-		{name: "ASG has no instance at all",
-			asgInstances: makeInstances(),
-			az:           aws.String("1a"),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := &autoScalingGroup{
-				instances: tt.asgInstances,
-			}
-			returnedInstance := a.getOnDemandInstanceInAZ(tt.az)
-			if !reflect.DeepEqual(returnedInstance, tt.expected) {
-				t.Errorf("getOnDemandInstanceInAZ received: %+v, expected: %+v",
-					returnedInstance,
-					tt.expected)
-			}
-		})
-	}
-}
-
-func TestGetAnyOnDemandInstance(t *testing.T) {
-	tests := []struct {
-		name         string
-		asgInstances instances
-		expected     []*instance
-	}{
-		{name: "ASG has no 'running' OnDemand instance",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"spot-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"spot-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"ondemand-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-				},
-			),
-			expected: []*instance{},
-		},
-		{name: "ASG has one 'running' OnDemand instance",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"spot-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"spot-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"ondemand-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-					"ondemand-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-				},
-			),
-			expected: []*instance{{
-				Instance: &ec2.Instance{
-					State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-					Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-					InstanceLifecycle: aws.String(""),
-				}},
-			},
-		},
-		{name: "ASG has multiple 'running' OnDemand instances",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"spot-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"spot-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"ondemand-running1": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-					"ondemand-running2": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-				},
-			),
-			expected: []*instance{
-				{
-					Instance: &ec2.Instance{
-						State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-						Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-						InstanceLifecycle: aws.String(""),
-					},
-				},
-				{
-					Instance: &ec2.Instance{
-						State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-						Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
-						InstanceLifecycle: aws.String(""),
-					},
-				},
-			},
-		},
-		{name: "ASG has no instance at all",
-			asgInstances: makeInstancesWithCatalog(map[string]*instance{}),
-			expected:     []*instance{},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var found = false
-
-			a := &autoScalingGroup{
-				instances: tt.asgInstances,
-			}
-			returnedInstance := a.getAnyOnDemandInstance()
-			if len(tt.expected) == 0 && returnedInstance != nil {
-				t.Errorf("getAnyOnDemandInstance received: %+v, expected: nil",
-					returnedInstance)
-			} else if len(tt.expected) != 0 {
-				for _, i := range tt.expected {
-					if reflect.DeepEqual(returnedInstance, i) {
-						found = true
-						break
-					}
-				}
-				if !found {
-					t.Errorf("getAnyOnDemandInstance received: %+v, expected to be in: %+v",
-						returnedInstance,
-						tt.expected)
-				}
-			}
-		})
-	}
-}
-
-func TestGetAnySpotInstance(t *testing.T) {
-	tests := []struct {
-		name         string
-		asgInstances instances
-		expected     []*instance
-	}{
-		{name: "ASG has no 'running' Spot instance",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"spot-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"ondemand-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-					"ondemand-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-				},
-			),
-			expected: []*instance{},
-		},
-		{name: "ASG has one 'running' Spot instance",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"spot-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"spot-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"ondemand-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-					"ondemand-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-				},
-			),
-			expected: []*instance{{
-				Instance: &ec2.Instance{
-					State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-					Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-					InstanceLifecycle: aws.String("spot"),
-				}},
-			},
-		},
-		{name: "ASG has multiple 'running' Spot instances",
-			asgInstances: makeInstancesWithCatalog(
-				map[string]*instance{
-					"spot-running1": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"spot-running2": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String("spot"),
-						},
-					},
-					"ondemand-stopped": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-					"ondemand-running": {
-						Instance: &ec2.Instance{
-							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-							InstanceLifecycle: aws.String(""),
-						},
-					},
-				},
-			),
-			expected: []*instance{
-				{
-					Instance: &ec2.Instance{
-						State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-						Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-						InstanceLifecycle: aws.String("spot"),
-					},
-				},
-				{
-					Instance: &ec2.Instance{
-						State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-						Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-						InstanceLifecycle: aws.String("spot"),
-					},
-				},
-			},
-		},
-		{name: "ASG has no instance at all",
-			asgInstances: makeInstancesWithCatalog(map[string]*instance{}),
-			expected:     []*instance{},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var found = false
-
-			a := &autoScalingGroup{
-				instances: tt.asgInstances,
-			}
-			returnedInstance := a.getAnySpotInstance()
-			if len(tt.expected) == 0 && returnedInstance != nil {
-				t.Errorf("getAnySpotInstance received: %+v, expected: nil",
-					returnedInstance)
-			} else if len(tt.expected) != 0 {
-				for _, i := range tt.expected {
-					if reflect.DeepEqual(returnedInstance, i) {
-						found = true
-						break
-					}
-				}
-				if !found {
-					t.Errorf("getAnySpotInstance received: %+v, expected to be in: %+v",
-						returnedInstance,
-						tt.expected)
-				}
-			}
-		})
-	}
-}
-
-func TestReplaceOnDemandInstanceWithSpot(t *testing.T) {
-	tests := []struct {
-		name     string
-		asg      *autoScalingGroup
-		spotID   string
-		expected error
-	}{
-		{name: "OnDemand is replaced by spot instance - min/max/des identical",
-			spotID:   "spot-running",
-			expected: nil,
-			asg: &autoScalingGroup{
-				name: "test-asg",
-				Group: &autoscaling.Group{
-					MaxSize:         aws.Int64(2),
-					MinSize:         aws.Int64(2),
-					DesiredCapacity: aws.Int64(2),
-				},
-				instances: makeInstancesWithCatalog(
-					map[string]*instance{
-						"ondemand-stopped": {
-							Instance: &ec2.Instance{
-								InstanceId:        aws.String("ondemand-stopped"),
-								State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-								Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-								InstanceLifecycle: aws.String(""),
-							},
-							region: &region{
-								services: connections{
-									ec2: &mockEC2{
-										tio:   nil,
-										tierr: nil,
-									},
-									autoScaling: &mockASG{
-										aio:       nil,
-										aierr:     nil,
-										tiiasgo:   nil,
-										tiiasgerr: nil,
-									},
-								},
-							},
-						},
-						"ondemand-running": {
-							Instance: &ec2.Instance{
-								InstanceId:        aws.String("ondemand-running"),
-								State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-								Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-								InstanceLifecycle: aws.String(""),
-							},
-							region: &region{
-								services: connections{
-									ec2: &mockEC2{
-										tio:   nil,
-										tierr: nil,
-									},
-								},
-							},
-						},
-					},
-				),
-				region: &region{
-					name: "test-region",
-					conf: &Config{},
-					services: connections{
-						autoScaling: &mockASG{
-							uasgo:     nil,
-							uasgerr:   nil,
-							dio:       nil,
-							dierr:     nil,
-							tiiasgo:   nil,
-							tiiasgerr: nil,
-						},
-						ec2: &mockEC2{
-							tio:   nil,
-							tierr: nil,
-						},
-					},
-					instances: makeInstancesWithCatalog(
-						map[string]*instance{
-							"spot-running": {
-								Instance: &ec2.Instance{
-									InstanceId:        aws.String("spot-running"),
-									State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-									Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-									InstanceLifecycle: aws.String("spot"),
-								},
-								region: &region{
-									services: connections{
-										ec2: &mockEC2{
-											tio:   nil,
-											tierr: nil,
-										},
-									},
-								},
-							},
-							"ondemand-stopped": {
-								Instance: &ec2.Instance{
-									InstanceId:        aws.String("ondemand-stopped"),
-									State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-									Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-									InstanceLifecycle: aws.String(""),
-								},
-								region: &region{
-									services: connections{
-										ec2: &mockEC2{
-											tio:   nil,
-											tierr: nil,
-										},
-									},
-								},
-							},
-							"ondemand-running": {
-								Instance: &ec2.Instance{
-									InstanceId:        aws.String("ondemand-running"),
-									State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-									Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-									InstanceLifecycle: aws.String(""),
-								},
-								region: &region{
-									services: connections{
-										ec2: &mockEC2{
-											tio:   nil,
-											tierr: nil,
-										},
-									},
-								},
-							},
-						},
-					),
-				},
-			},
-		},
-		{name: "OnDemand is replaced by spot instance - min/max/des different",
-			spotID:   "spot-running",
-			expected: nil,
-			asg: &autoScalingGroup{
-				name: "test-asg",
-				Group: &autoscaling.Group{
-					MaxSize:         aws.Int64(4),
-					MinSize:         aws.Int64(1),
-					DesiredCapacity: aws.Int64(2),
-				},
-				instances: makeInstancesWithCatalog(
-					map[string]*instance{
-						"ondemand-running": {
-							Instance: &ec2.Instance{
-								InstanceId:        aws.String("ondemand-running"),
-								State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-								Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-								InstanceLifecycle: aws.String(""),
-							},
-							region: &region{
-								services: connections{
-									ec2: &mockEC2{
-										tio:   nil,
-										tierr: nil,
-									},
-								},
-							},
-						},
-					},
-				),
-				region: &region{
-					name: "test-region",
-					conf: &Config{},
-					services: connections{
-						autoScaling: &mockASG{
-							uasgo:     nil,
-							uasgerr:   nil,
-							dio:       nil,
-							dierr:     nil,
-							tiiasgo:   nil,
-							tiiasgerr: nil,
-						},
-						ec2: &mockEC2{
-							tio:   nil,
-							tierr: nil,
-						},
-					},
-					instances: makeInstancesWithCatalog(
-						map[string]*instance{
-							"spot-running": {
-								Instance: &ec2.Instance{
-									InstanceId:        aws.String("spot-running"),
-									State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-									Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-									InstanceLifecycle: aws.String("spot"),
-								},
-								region: &region{
-									services: connections{
-										ec2: &mockEC2{
-											tio:   nil,
-											tierr: nil,
-										},
-									},
-								},
-							},
-						},
-					),
-				},
-			},
-		},
-		{name: "no spot instances found in region",
-			spotID:   "spot-not-found",
-			expected: errors.New("couldn't find spot instance to use"),
-			asg: &autoScalingGroup{
-				name: "test-asg",
-				Group: &autoscaling.Group{
-					MaxSize:         aws.Int64(4),
-					MinSize:         aws.Int64(2),
-					DesiredCapacity: aws.Int64(2),
-				},
-				region: &region{
-					name: "test-region",
-					conf: &Config{},
-					services: connections{
-						autoScaling: &mockASG{
-							uasgo:     nil,
-							uasgerr:   nil,
-							dio:       nil,
-							dierr:     nil,
-							tiiasgo:   nil,
-							tiiasgerr: nil,
-						},
-					},
-					instances: makeInstancesWithCatalog(
-						map[string]*instance{
-							"spot-running": {
-								Instance: &ec2.Instance{
-									InstanceId:        aws.String("spot-running"),
-									State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-									Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-									InstanceLifecycle: aws.String("spot"),
-								},
-							},
-							"ondemand-stopped": {
-								Instance: &ec2.Instance{
-									InstanceId:        aws.String("ondemand-stopped"),
-									State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-									Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
-									InstanceLifecycle: aws.String(""),
-								},
-							},
-							"ondemand-running": {
-								Instance: &ec2.Instance{
-									InstanceId:        aws.String("ondemand-running"),
-									State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
-									Placement:         &ec2.Placement{AvailabilityZone: aws.String("1a")},
-									InstanceLifecycle: aws.String(""),
-								},
-							},
-						},
-					),
-				},
-			},
-		},
-		{name: "no OnDemand instances found in asg",
-			spotID:   "spot-running",
-			expected: errors.New("couldn't find ondemand instance to replace"),
-			asg: &autoScalingGroup{
-				name: "test-asg",
-				Group: &autoscaling.Group{
-					MaxSize:         aws.Int64(4),
-					MinSize:         aws.Int64(1),
-					DesiredCapacity: aws.Int64(2),
-				},
-				instances: makeInstances(),
-				region: &region{
-					name: "test-region",
-					conf: &Config{},
-					services: connections{
-						autoScaling: &mockASG{
-							uasgo:     nil,
-							uasgerr:   nil,
-							dio:       nil,
-							dierr:     nil,
-							tiiasgo:   nil,
-							tiiasgerr: nil,
-						},
-					},
-					instances: makeInstancesWithCatalog(
-						map[string]*instance{
-							"spot-running": {
-								Instance: &ec2.Instance{
-									InstanceId:        aws.String("spot-running"),
-									State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameStopped)},
-									Placement:         &ec2.Placement{AvailabilityZone: aws.String("1z")},
-									InstanceLifecycle: aws.String("spot"),
-								},
-								region: &region{
-									services: connections{
-										ec2: &mockEC2{
-											tio:   nil,
-											tierr: nil,
-										},
-									},
-								},
-							},
-						},
-					),
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			returned := tt.asg.replaceOnDemandInstanceWithSpot(tt.spotID)
-			CheckErrors(t, returned, tt.expected)
-		})
-		t.Run(tt.name+"-detach-method", func(t *testing.T) {
-			tt.asg.terminationMethod = "detach"
-			returned := tt.asg.replaceOnDemandInstanceWithSpot(tt.spotID)
-			CheckErrors(t, returned, tt.expected)
-		})
-	}
-}
-
 func TestGetAllowedInstanceTypes(t *testing.T) {
 	tests := []struct {
 		name         string
 		expected     []string
 		instanceInfo *instance
 		asg          *autoScalingGroup
-		asgtags      []*autoscaling.TagDescription
+		asgTags      []*autoscaling.TagDescription
 	}{
 		{name: "Single Type Tag c2.xlarge",
 			expected: []string{"c2.xlarge"},
@@ -2724,14 +1145,15 @@ func TestGetAllowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						AllowedInstanceTypes: "",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							AllowedInstanceTypes: "",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
 				},
 			},
-			asgtags: []*autoscaling.TagDescription{
+			asgTags: []*autoscaling.TagDescription{
 				{
 					Key:   aws.String("autospotting_allowed_instance_types"),
 					Value: aws.String("c2.xlarge"),
@@ -2750,14 +1172,15 @@ func TestGetAllowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						AllowedInstanceTypes: "c2.xlarge",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							AllowedInstanceTypes: "c2.xlarge",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
 				},
 			},
-			asgtags: []*autoscaling.TagDescription{},
+			asgTags: []*autoscaling.TagDescription{},
 		},
 		{name: "Single Type from Base c2.xlarge",
 			expected: []string{"c2.xlarge"},
@@ -2771,14 +1194,15 @@ func TestGetAllowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						AllowedInstanceTypes: "current",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							AllowedInstanceTypes: "current",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
 				},
 			},
-			asgtags: []*autoscaling.TagDescription{},
+			asgTags: []*autoscaling.TagDescription{},
 		},
 		{name: "ASG precedence on command line",
 			expected: []string{"c4.4xlarge"},
@@ -2792,14 +1216,15 @@ func TestGetAllowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						AllowedInstanceTypes: "c2.xlarge",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							AllowedInstanceTypes: "c2.xlarge",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
 				},
 			},
-			asgtags: []*autoscaling.TagDescription{
+			asgTags: []*autoscaling.TagDescription{
 				{
 					Key:   aws.String("autospotting_allowed_instance_types"),
 					Value: aws.String("c4.4xlarge"),
@@ -2818,14 +1243,15 @@ func TestGetAllowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						AllowedInstanceTypes: "c4.xlarge",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							AllowedInstanceTypes: "c4.xlarge",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
 				},
 			},
-			asgtags: []*autoscaling.TagDescription{
+			asgTags: []*autoscaling.TagDescription{
 				{
 					Key:   aws.String("autospotting_allowed_instance_types"),
 					Value: aws.String("current"),
@@ -2844,14 +1270,15 @@ func TestGetAllowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						AllowedInstanceTypes: "c2.xlarge,t2.medium,c3.small",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							AllowedInstanceTypes: "c2.xlarge,t2.medium,c3.small",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
 				},
 			},
-			asgtags: []*autoscaling.TagDescription{},
+			asgTags: []*autoscaling.TagDescription{},
 		},
 		{name: "Space separated list",
 			expected: []string{"c2.xlarge", "t2.medium", "c3.small"},
@@ -2865,14 +1292,15 @@ func TestGetAllowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						AllowedInstanceTypes: "c2.xlarge t2.medium c3.small",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							AllowedInstanceTypes: "c2.xlarge t2.medium c3.small",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
 				},
 			},
-			asgtags: []*autoscaling.TagDescription{},
+			asgTags: []*autoscaling.TagDescription{},
 		},
 		{name: "No empty elements in comma separated list",
 			expected: []string{"c2.xlarge", "t2.medium", "c3.small"},
@@ -2886,14 +1314,15 @@ func TestGetAllowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						AllowedInstanceTypes: ",,c2.xlarge,,,t2.medium,c3.small,,",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							AllowedInstanceTypes: ",,c2.xlarge,,,t2.medium,c3.small,,",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
 				},
 			},
-			asgtags: []*autoscaling.TagDescription{},
+			asgTags: []*autoscaling.TagDescription{},
 		},
 		{name: "No empty elements in space separated list",
 			expected: []string{"c2.xlarge", "t2.medium", "c3.small"},
@@ -2907,21 +1336,22 @@ func TestGetAllowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						AllowedInstanceTypes: "   c2.xlarge    t2.medium  c3.small  ",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							AllowedInstanceTypes: "   c2.xlarge    t2.medium  c3.small  ",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
 				},
 			},
-			asgtags: []*autoscaling.TagDescription{},
+			asgTags: []*autoscaling.TagDescription{},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			a := tt.asg
-			a.Tags = tt.asgtags
+			a.Tags = tt.asgTags
 			baseInstance := tt.instanceInfo
 			allowed := a.getAllowedInstanceTypes(baseInstance)
 			if !reflect.DeepEqual(allowed, tt.expected) {
@@ -2952,8 +1382,9 @@ func TestGetDisallowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						DisallowedInstanceTypes: "",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							DisallowedInstanceTypes: "",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
@@ -2978,8 +1409,9 @@ func TestGetDisallowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						DisallowedInstanceTypes: "c2.xlarge",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							DisallowedInstanceTypes: "c2.xlarge",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
@@ -2999,8 +1431,9 @@ func TestGetDisallowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						DisallowedInstanceTypes: "c2.xlarge",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							DisallowedInstanceTypes: "c2.xlarge",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
@@ -3025,8 +1458,9 @@ func TestGetDisallowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						DisallowedInstanceTypes: "c2.xlarge,t2.medium,c3.small",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							DisallowedInstanceTypes: "c2.xlarge,t2.medium,c3.small",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
@@ -3046,8 +1480,9 @@ func TestGetDisallowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						DisallowedInstanceTypes: "c2.xlarge t2.medium c3.small",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							DisallowedInstanceTypes: "c2.xlarge t2.medium c3.small",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
@@ -3067,8 +1502,9 @@ func TestGetDisallowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						DisallowedInstanceTypes: ",,c2.xlarge,,,t2.medium,c3.small,,",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							DisallowedInstanceTypes: ",,c2.xlarge,,,t2.medium,c3.small,,",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
@@ -3088,8 +1524,9 @@ func TestGetDisallowedInstanceTypes(t *testing.T) {
 				name: "TestASG",
 				region: &region{
 					conf: &Config{
-						DisallowedInstanceTypes: "   c2.xlarge    t2.medium  c3.small  ",
-					},
+						AutoScalingConfig: AutoScalingConfig{
+							DisallowedInstanceTypes: "   c2.xlarge    t2.medium  c3.small  ",
+						}},
 				},
 				Group: &autoscaling.Group{
 					DesiredCapacity: aws.Int64(4),
@@ -3165,128 +1602,542 @@ func Test_autoScalingGroup_hasMemberInstance(t *testing.T) {
 	}
 }
 
-func Test_autoScalingGroup_findUnattachedInstanceLaunchedForThisASG(t *testing.T) {
-
+func Test_autoScalingGroup_getAnyUnprotectedOnDemandInstance(t *testing.T) {
 	tests := []struct {
-		name string
-		asg  autoScalingGroup
+		name         string
+		asgInstances instances
+
 		want *instance
 	}{
 		{
-			name: "no instances launched for this ASG",
-			asg: autoScalingGroup{
-				name: "mygroup",
-				region: &region{
-					instances: makeInstancesWithCatalog(
-						map[string]*instance{
-							"id-1": {
-								Instance: &ec2.Instance{
-									InstanceId: aws.String("id-1"),
-									Tags:       []*ec2.Tag{},
+			name: "ASG has unprotected and protected from scale-in instance",
+			asgInstances: makeInstancesWithCatalog(
+				instanceMap{
+					"ondemand-unprotected": {
+						Instance: &ec2.Instance{
+							InstanceId:        aws.String("ondemand-unprotected"),
+							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
+							InstanceLifecycle: aws.String(""),
+						},
+						asg: &autoScalingGroup{
+							Group: &autoscaling.Group{
+								Instances: []*autoscaling.Instance{
+									{
+										InstanceId:           aws.String("ondemand-unprotected"),
+										ProtectedFromScaleIn: aws.Bool(false),
+									},
 								},
 							},
 						},
-					),
-				},
-			},
-			want: nil,
-		},
-		{
-			name: "instance launched for another ASG",
-			asg: autoScalingGroup{
-				name: "mygroup",
-				region: &region{
-					instances: makeInstancesWithCatalog(
-						map[string]*instance{
-							"id-1": {
-								Instance: &ec2.Instance{
-									InstanceId: aws.String("id-1"),
-									Tags:       []*ec2.Tag{},
-								},
-							},
-							"id-2": {
-								Instance: &ec2.Instance{
-									InstanceId: aws.String("id-2"),
-									Tags: []*ec2.Tag{
-										{
-											Key:   aws.String("launched-for-asg"),
-											Value: aws.String("another-asg"),
-										},
-										{
-											Key:   aws.String("another-key"),
-											Value: aws.String("another-value"),
+						region: &region{
+							services: connections{
+								ec2: mockEC2{
+									diao: &ec2.DescribeInstanceAttributeOutput{
+										// not protected from termination
+										DisableApiTermination: &ec2.AttributeBooleanValue{
+											Value: aws.Bool(false),
 										},
 									},
 								},
 							},
 						},
-					),
-				},
-			},
-			want: nil,
-		}, {
-			name: "instance launched for current ASG",
-			asg: autoScalingGroup{
-				name: "mygroup",
-				Group: &autoscaling.Group{
-					Instances: []*autoscaling.Instance{
-						{InstanceId: aws.String("foo")},
-						{InstanceId: aws.String("bar")},
-						{InstanceId: aws.String("baz")},
+					},
+					"ondemand-protected-scale-in": {
+						Instance: &ec2.Instance{
+							InstanceId:        aws.String("ondemand-protected-scale-in"),
+							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
+							InstanceLifecycle: aws.String(""),
+						},
+						asg: &autoScalingGroup{
+							Group: &autoscaling.Group{
+								Instances: []*autoscaling.Instance{
+									{
+										InstanceId:           aws.String("ondemand-protected-scale-in"),
+										ProtectedFromScaleIn: aws.Bool(true),
+										AvailabilityZone:     aws.String("1b"),
+									},
+								},
+							},
+						},
+						region: &region{
+							services: connections{
+								ec2: mockEC2{
+									diao: &ec2.DescribeInstanceAttributeOutput{
+										// not protected from termination
+										DisableApiTermination: &ec2.AttributeBooleanValue{
+											Value: aws.Bool(false),
+										},
+									},
+								},
+							},
+						},
 					},
 				},
-
-				region: &region{
-					instances: makeInstancesWithCatalog(
-						map[string]*instance{
-							"id-1": {
-								Instance: &ec2.Instance{
-									InstanceId: aws.String("id-1"),
-									Tags:       []*ec2.Tag{},
-								},
-							},
-							"id-2": {
-								Instance: &ec2.Instance{
-									InstanceId: aws.String("id-2"),
-									Tags: []*ec2.Tag{
-										{
-											Key:   aws.String("launched-for-asg"),
-											Value: aws.String("mygroup"),
-										},
-										{
-											Key:   aws.String("another-key"),
-											Value: aws.String("another-value"),
-										},
-									},
-								},
-							},
-						},
-					),
-				},
-			},
+			),
 			want: &instance{
 				Instance: &ec2.Instance{
-					InstanceId: aws.String("id-2"),
-					Tags: []*ec2.Tag{
-						{
-							Key:   aws.String("launched-for-asg"),
-							Value: aws.String("mygroup"),
+					InstanceId:        aws.String("ondemand-unprotected"),
+					State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+					Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
+					InstanceLifecycle: aws.String(""),
+				},
+				asg: &autoScalingGroup{
+					Group: &autoscaling.Group{
+						Instances: []*autoscaling.Instance{
+							{
+								InstanceId:           aws.String("ondemand-unprotected"),
+								ProtectedFromScaleIn: aws.Bool(false),
+							},
 						},
-						{
-							Key:   aws.String("another-key"),
-							Value: aws.String("another-value"),
+					},
+				},
+				region: &region{
+					services: connections{
+						ec2: mockEC2{
+							diao: &ec2.DescribeInstanceAttributeOutput{
+								// not protected from termination
+								DisableApiTermination: &ec2.AttributeBooleanValue{
+									Value: aws.Bool(false),
+								},
+							},
 						},
 					},
 				},
 			},
+		},
+
+		{
+			name: "ASG has unprotected and protected from termination instance",
+			asgInstances: makeInstancesWithCatalog(
+				instanceMap{
+					"ondemand-unprotected": {
+						Instance: &ec2.Instance{
+							InstanceId:        aws.String("ondemand-unprotected"),
+							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
+							InstanceLifecycle: aws.String(""),
+						},
+						asg: &autoScalingGroup{
+							Group: &autoscaling.Group{
+								Instances: []*autoscaling.Instance{
+									{
+										InstanceId:           aws.String("ondemand-unprotected"),
+										ProtectedFromScaleIn: aws.Bool(false),
+									},
+								},
+							},
+						},
+						region: &region{
+							services: connections{
+								ec2: mockEC2{
+									diao: &ec2.DescribeInstanceAttributeOutput{
+										// not protected from termination
+										DisableApiTermination: &ec2.AttributeBooleanValue{
+											Value: aws.Bool(false),
+										},
+									},
+								},
+							},
+						},
+					},
+					"ondemand-protected-termination": {
+						Instance: &ec2.Instance{
+							InstanceId:        aws.String("ondemand-protected-termination"),
+							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
+							InstanceLifecycle: aws.String(""),
+						},
+						asg: &autoScalingGroup{
+							Group: &autoscaling.Group{
+								Instances: []*autoscaling.Instance{
+									{
+										InstanceId:           aws.String("ondemand-protected-termination"),
+										ProtectedFromScaleIn: aws.Bool(false),
+									},
+								},
+							},
+						},
+						region: &region{
+							services: connections{
+								ec2: mockEC2{
+									diao: &ec2.DescribeInstanceAttributeOutput{
+										// not protected from termination
+										DisableApiTermination: &ec2.AttributeBooleanValue{
+											Value: aws.Bool(true),
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			),
+			want: &instance{
+				Instance: &ec2.Instance{
+					InstanceId:        aws.String("ondemand-unprotected"),
+					State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+					Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
+					InstanceLifecycle: aws.String(""),
+				},
+				asg: &autoScalingGroup{
+					Group: &autoscaling.Group{
+						Instances: []*autoscaling.Instance{
+							{
+								InstanceId:           aws.String("ondemand-unprotected"),
+								ProtectedFromScaleIn: aws.Bool(false),
+							},
+						},
+					},
+				},
+				region: &region{
+					services: connections{
+						ec2: mockEC2{
+							diao: &ec2.DescribeInstanceAttributeOutput{
+								// not protected from termination
+								DisableApiTermination: &ec2.AttributeBooleanValue{
+									Value: aws.Bool(false),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "ASG has no unprotected instances in AZ",
+			asgInstances: makeInstancesWithCatalog(
+				instanceMap{
+					"ondemand-protected-scale-in": {
+						Instance: &ec2.Instance{
+							InstanceId:        aws.String("ondemand-protected-scale-in"),
+							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1c")},
+							InstanceLifecycle: aws.String(""),
+						},
+						asg: &autoScalingGroup{
+							Group: &autoscaling.Group{
+								Instances: []*autoscaling.Instance{
+									{
+										InstanceId:           aws.String("ondemand-protected-scale-in"),
+										ProtectedFromScaleIn: aws.Bool(true),
+										AvailabilityZone:     aws.String("1c"),
+									},
+								},
+							},
+						},
+						region: &region{
+							services: connections{
+								ec2: mockEC2{
+									diao: &ec2.DescribeInstanceAttributeOutput{
+										DisableApiTermination: &ec2.AttributeBooleanValue{
+											Value: aws.Bool(false),
+										},
+									},
+								},
+							},
+						},
+					},
+					"ondemand-protected-termination": {
+						Instance: &ec2.Instance{
+							InstanceId:        aws.String("ondemand-protected-termination"),
+							State:             &ec2.InstanceState{Name: aws.String(ec2.InstanceStateNameRunning)},
+							Placement:         &ec2.Placement{AvailabilityZone: aws.String("1b")},
+							InstanceLifecycle: aws.String(""),
+						},
+						asg: &autoScalingGroup{
+							Group: &autoscaling.Group{
+								Instances: []*autoscaling.Instance{
+									{
+										InstanceId:           aws.String("ondemand-protected-termination"),
+										ProtectedFromScaleIn: aws.Bool(false),
+									},
+								},
+							},
+						},
+						region: &region{
+							services: connections{
+								ec2: mockEC2{
+									diao: &ec2.DescribeInstanceAttributeOutput{
+										DisableApiTermination: &ec2.AttributeBooleanValue{
+											Value: aws.Bool(true),
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			),
+			want: nil,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			a := tt.asg
+			a := &autoScalingGroup{
+				name:      tt.name,
+				instances: tt.asgInstances,
+			}
+			if got := a.getAnyUnprotectedOnDemandInstance(); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("autoScalingGroup.getAnyUnprotectedOnDemandInstance() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
 
-			if got := a.findUnattachedInstanceLaunchedForThisASG(); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("autoScalingGroup.findUnattachedInstanceLaunchedForThisASG() = %v, want %v", got, tt.want)
+func Test_autoScalingGroup_needReplaceOnDemandInstances(t *testing.T) {
+
+	tests := []struct {
+		name        string
+		instances   instances
+		minOnDemand int64
+		wantNeed    bool
+		wantTotal   int64
+	}{
+		{
+			name:      "empty group",
+			instances: makeInstancesWithCatalog(instanceMap{}),
+			wantNeed:  true,
+			wantTotal: 0,
+		},
+		{
+			name:        "group with more on-demand instances than enough",
+			minOnDemand: 0,
+			instances: makeInstancesWithCatalog(instanceMap{
+				"i-1": &instance{
+					Instance: &ec2.Instance{
+						State: &ec2.InstanceState{
+							Name: aws.String("running"),
+						},
+					},
+				},
+			}),
+			wantNeed:  true,
+			wantTotal: 1,
+		},
+		{
+			name:        "group with as much on-demand instances as desired",
+			minOnDemand: 1,
+			instances: makeInstancesWithCatalog(instanceMap{
+				"i-1": &instance{
+					Instance: &ec2.Instance{
+						State: &ec2.InstanceState{
+							Name: aws.String("running"),
+						},
+					},
+				},
+			}),
+			wantNeed:  false,
+			wantTotal: 1,
+		},
+		{
+			name:        "group with fewer on-demand instances than desired",
+			minOnDemand: 2,
+			instances: makeInstancesWithCatalog(instanceMap{
+				"i-1": &instance{
+					Instance: &ec2.Instance{
+						State: &ec2.InstanceState{
+							Name: aws.String("running"),
+						},
+					},
+				},
+			}),
+			wantNeed:  false,
+			wantTotal: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := &autoScalingGroup{
+				instances: tt.instances,
+				config: AutoScalingConfig{
+					MinOnDemand: tt.minOnDemand,
+				},
+			}
+			gotNeed, gotTotal := a.needReplaceOnDemandInstances()
+			if gotNeed != tt.wantNeed {
+				t.Errorf("autoScalingGroup.needReplaceOnDemandInstances() got = %v, want %v", gotNeed, tt.wantNeed)
+
+			}
+			if gotTotal != tt.wantTotal {
+				t.Errorf("autoScalingGroup.needReplaceOnDemandInstances() got1 = %v, want %v", gotTotal, tt.wantTotal)
+			}
+		})
+	}
+}
+
+func Test_autoScalingGroup_cronEventAction(t *testing.T) {
+	asgNoInstances := autoScalingGroup{
+		Group: &autoscaling.Group{},
+		region: &region{
+			conf: &Config{
+				AutoScalingConfig: AutoScalingConfig{
+					CronSchedule:      DefaultCronSchedule,
+					CronScheduleState: "on",
+				},
+				LicenseType: "evaluation",
+				Version:     "custom",
+			},
+			instances: makeInstancesWithCatalog(
+				instanceMap{}),
+		},
+	}
+
+	asgCantTerminateOnDemandInstance := autoScalingGroup{
+
+		Group: &autoscaling.Group{
+			Instances: []*autoscaling.Instance{
+				{
+					InstanceId:           aws.String("i-ondemand"),
+					ProtectedFromScaleIn: aws.Bool(false),
+					LifecycleState:       aws.String("Running"),
+				},
+			},
+		},
+		region: &region{
+			conf: &Config{
+				AutoScalingConfig: AutoScalingConfig{
+					CronSchedule:      DefaultCronSchedule,
+					CronScheduleState: "on",
+					MinOnDemandNumber: 1,
+				},
+				LicenseType: "custom",
+				Version:     "nightly",
+			},
+			instances: makeInstancesWithCatalog(
+				instanceMap{
+					"i-ondemand": {
+						Instance: &ec2.Instance{
+							InstanceId: aws.String("i-ondemand"),
+
+							Placement: &ec2.Placement{
+								AvailabilityZone: aws.String("us-east-1a"),
+							},
+							State: &ec2.InstanceState{
+								Name: aws.String(ec2.InstanceStateNameRunning),
+							},
+						},
+						price: 30.3,
+						typeInfo: instanceTypeInformation{
+							pricing: prices{
+								onDemand: 30.3,
+								spot: spotPriceMap{
+									"us-east-1a": 0.2,
+								},
+							},
+						},
+					},
+				}),
+			services: connections{
+				ec2: mockEC2{
+					diao: &ec2.DescribeInstanceAttributeOutput{},
+				},
+			},
+		},
+	}
+
+	// asgTerminateOnDemandInstance := autoScalingGroup{
+
+	// 	Group: &autoscaling.Group{
+	// 		Instances: []*autoscaling.Instance{
+	// 			{
+	// 				InstanceId:           aws.String("i-ondemand"),
+	// 				ProtectedFromScaleIn: aws.Bool(false),
+	// 				LifecycleState:       aws.String("Running"),
+	// 			},
+	// 		},
+	// 	},
+	// 	region: &region{
+	// 		conf: &Config{
+	// 			AutoScalingConfig: AutoScalingConfig{
+	// 				CronSchedule:      DefaultCronSchedule,
+	// 				CronScheduleState: "on",
+	// 				MinOnDemandNumber: 0,
+	// 			},
+	// 			LicenseType: "custom",
+	// 			Version:     "nightly",
+	// 			FinalRecap:  make(map[string][]string),
+	// 		},
+	// 		instances: makeInstancesWithCatalog(
+	// 			instanceMap{
+	// 				"i-ondemand": {
+	// 					Instance: &ec2.Instance{
+	// 						InstanceId: aws.String("i-ondemand"),
+
+	// 						Placement: &ec2.Placement{
+	// 							AvailabilityZone: aws.String("us-east-1a"),
+	// 						},
+	// 						State: &ec2.InstanceState{
+	// 							Name: aws.String(ec2.InstanceStateNameRunning),
+	// 						},
+	// 					},
+	// 					price: 30.3,
+	// 					typeInfo: instanceTypeInformation{
+	// 						pricing: prices{
+	// 							onDemand: 30.3,
+	// 							spot: spotPriceMap{
+	// 								"us-east-1a": 0.2,
+	// 							},
+	// 						},
+	// 					},
+	// 				},
+	// 			}),
+	// 		services: connections{
+	// 			ec2: mockEC2{
+	// 				diao: &ec2.DescribeInstanceAttributeOutput{},
+	// 			},
+	// 		},
+	// 	},
+	// }
+
+	tests := []struct {
+		name string
+		asg  *autoScalingGroup
+		want runer
+	}{
+		{name: "should not run",
+
+			asg: &autoScalingGroup{
+				Group: &autoscaling.Group{},
+				region: &region{
+					conf: &Config{
+						AutoScalingConfig: AutoScalingConfig{
+							CronSchedule:      DefaultCronSchedule,
+							CronScheduleState: "off",
+						},
+					},
+					instances: makeInstancesWithCatalog(instanceMap{}),
+				},
+			},
+			want: skipRun{reason: "outside-cron-schedule"},
+		},
+
+		{name: "no instances",
+			asg:  &asgNoInstances,
+			want: skipRun{reason: "no-instances-to-replace"},
+		},
+
+		{name: "not allowed to terminate on demand instance",
+			asg:  &asgCantTerminateOnDemandInstance,
+			want: skipRun{reason: "not-allowed-to-replace-more-instances"},
+		},
+
+		// {name: "terminate on demand instance",
+		// 	asg: &asgTerminateOnDemandInstance,
+		// 	want: replaceAndTerminateInstance{
+		// 		target{
+		// 			autospotting:     &autospotting{},
+		// 			totalInstances:   0,
+		// 			onDemandInstance: asgTerminateOnDemandInstance.region.instances.get("i-ondemand"),
+		// 		},
+		// 	},
+		// },
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.asg.cronEventAction(); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("autoScalingGroup.cronEventAction() \ngot %#v, \nwant %#v", got, tt.want)
 			}
 		})
 	}

@@ -1,12 +1,18 @@
-FROM golang:1.10.0-alpine as golang
+FROM golang:1.18-alpine as golang
 RUN apk add -U --no-cache ca-certificates git make
-RUN go get -v github.com/cristim/autospotting/...
-WORKDIR /go/src/github.com/cristim/autospotting/
-RUN FLAVOR=nightly CGO_ENABLED=0 make
+
+COPY go.mod go.sum /src/
+# Download dependencies
+WORKDIR /src
+RUN GOPROXY=direct go mod download
+
+COPY . /src
+
+ARG flavor=custom
+RUN FLAVOR="$flavor" CGO_ENABLED=0 GOPROXY=direct make
 
 FROM scratch
-WORKDIR /
-COPY LICENSE BINARY_LICENSE /
-COPY --from=golang /go/src/github.com/cristim/autospotting/autospotting .
+COPY LICENSE BINARY_LICENSE THIRDPARTY /
 COPY --from=golang /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-ENTRYPOINT ["./autospotting"]
+COPY --from=golang /src/AutoSpotting .
+ENTRYPOINT ["./AutoSpotting"]

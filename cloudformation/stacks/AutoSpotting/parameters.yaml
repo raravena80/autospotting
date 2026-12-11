@@ -6,31 +6,22 @@
 # installed using pip, or from https://github.com/elias5000/clouds-aws. The same
 # values can be passed manually when you run the stack from the AWS console.
 
-# Default value: rate(5 minutes)
-ExecutionFrequency: rate(1 minute)
+# DeployRegionalResourcesStackSet: 'true'
+# SQSQueueName: AutoSpotting.fifo
+
+# Default value: rate(30 minutes)
+ExecutionFrequency: rate(2 minutes)
 
 # Tag to be applied on the Lambda function
 LambdaFunctionTagKey: Name
 LambdaFunctionTagValue: autospotting
 
-# This only needs to be changed if you update from an old build that was using
-# the Python shim for Go before AWS released official Go support for Lambda.
-# Because Lambda caches the code based on the path, you likely also need to
-# update the LambdaZipPath to explicitly pick up a more recent build.
-LambdaHandlerFunction: autospotting
-
 # You may need to change this on large installations if you run into out of
 # memory situations.
 LambdaMemorySize: '1024'
 
-# Change this section if you run it from your own bucket. This bucket should be
-# created in advance. Because of Lambda restrictions, the stack and the S3
-# bucket have to be located in the same region.
-LambdaS3Bucket: cloudprowess
-LambdaZipPath: nightly/lambda.zip
-
 # Default value: 0
-MinOnDemandNumber: '1'
+MinOnDemandNumber: '0'
 
 # Valid choices:
 # - for EC2 Classic environments: Linux/UNIX | SUSE Linux | Windows
@@ -40,3 +31,5 @@ SpotProductDescription: Linux/UNIX (Amazon VPC)
 
 # Valid choices: opt-in (default), opt-out
 TagFilteringMode: opt-out
+
+SourceImageTag: 1.0.9-rc7

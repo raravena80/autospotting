@@ -1,6 +1,10 @@
+// Copyright (c) 2016-2022 Cristian Măgherușan-Stanciu
+// Licensed under the Open Software License version 3.0
+
 package autospotting
 
 import (
+	"log"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -18,7 +22,7 @@ func (s *spotPrices) fetch(product string,
 	availabilityZone *string,
 	instanceTypes []*string) error {
 
-	logger.Println(s.conn.region, "Requesting spot prices")
+	log.Println(s.conn.region, "Requesting spot prices")
 
 	ec2Conn := s.conn.ec2
 	params := &ec2.DescribeSpotPriceHistoryInput{
@@ -31,14 +35,19 @@ func (s *spotPrices) fetch(product string,
 		InstanceTypes:    instanceTypes,
 	}
 
-	resp, err := ec2Conn.DescribeSpotPriceHistory(params)
+	data := []*ec2.SpotPrice{}
+	err := ec2Conn.DescribeSpotPriceHistoryPages(params, func(page *ec2.DescribeSpotPriceHistoryOutput, lastPage bool) bool {
+		data = append(data, page.SpotPriceHistory...)
+		debug.Printf("DescribeSpotPriceHistory lastPage: %v", lastPage)
+		return true
+	})
 
 	if err != nil {
-		logger.Println(s.conn.region, "Failed requesting spot prices:", err.Error())
+		log.Println(s.conn.region, "Failed requesting spot prices:", err.Error())
 		return err
 	}
 
-	s.data = resp.SpotPriceHistory
+	s.data = data
 
 	return nil
 }
